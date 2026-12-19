@@ -1,0 +1,83 @@
+#version 450
+// Hierarchical block matching, one pyramid level at a time. Finds, for each
+// 4x4 block of A, where it went in B. Vectors are in full-size pixels.
+// SPDX-License-Identifier: LGPL-2.1-or-later
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 2) uniform sampler2D texA;
+layout(binding = 3) uniform sampler2D texB;
+layout(binding = 4) uniform sampler2D parent;
+layout(binding = 8) uniform writeonly image2D dst;
+
+layout(push_constant) uniform PC {
+    float scale;   // full-size pixels per pixel at this level
+    int coarsest;
+    int radius;
+    float lambda;
+} pc;
+
+float ref[16];
+vec2 center, texel, pred;
+
+// 16 bilinear taps, each covering 2x2 pixels, for an 8x8 window
+vec2 tap(int i) { return vec2(i & 3, i >> 2) * 2.0 - 3.0; }
+
+float cost(vec2 v)
+{
+    float s = 0.0;
+    for (int i = 0; i < 16; i++)
+        s += abs(ref[i] - textureLod(texB, (center + tap(i) + v) * texel, 0.0).r);
+    return s / 16.0 + pc.lambda * min(length(v - pred), 8.0);
+}
+
+void main()
+{
+    ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(g, imageSize(dst))))
+        return;
+    texel = 1.0 / vec2(textureSize(texA, 0));
+    center = vec2(g) * 4.0 + 2.0;
+    for (int i = 0; i < 16; i++)
+        ref[i] = textureLod(texA, (center + tap(i)) * texel, 0.0).r;
+
+    vec2 best = vec2(0.0);
+    float low;
+    if (pc.coarsest != 0) {
+        pred = vec2(0.0);
+        low = cost(best);
+        for (int y = -pc.radius; y <= pc.radius; y++)
+            for (int x = -pc.radius; x <= pc.radius; x++) {
+                vec2 v = vec2(x, y);
+                float c = cost(v);
+                if (c < low) { low = c; best = v; }
+            }
+    } else {
+        ivec2 pg = g / 2, top = textureSize(parent, 0) - 1;
+        pred = texelFetch(parent, min(pg, top), 0).xy / pc.scale;
+        best = pred;
+        low = cost(best);
+        float c = cost(vec2(0.0));
+        if (c < low) { low = c; best = vec2(0.0); }
+        // The parents nearest to this block matter most
+        ivec2 q = (g & 1) * 2 - 1;
+        for (int i = 0; i < 6 && low > 0.003; i++) {
+            ivec2 o = i == 0 ? ivec2(q.x, 0) : i == 1 ? ivec2(0, q.y)
+                    : i == 2 ? q : i == 3 ? ivec2(-q.x, 0)
+                    : i == 4 ? ivec2(0, -q.y) : q * 2;
+            vec2 v = texelFetch(parent, clamp(pg + o, ivec2(0), top), 0).xy / pc.scale;
+            c = cost(v);
+            if (c < low) { low = c; best = v; }
+        }
+    }
+
+    // Coarse levels only need whole steps: the next level refines them
+    float finest = pc.scale > 2.0 ? 0.5 : 0.125;
+    for (float s = 1.0; s >= finest && low > 0.003; s *= 0.5) {
+        vec2 from = best;
+        for (int i = 0; i < 4; i++) {
+            vec2 v = from + (i < 2 ? vec2(i * 2 - 1, 0) : vec2(0, i * 2 - 5)) * s;
+            float c = cost(v);
+            if (c < low) { low = c; best = v; }
+        }
+    }
+    imageStore(dst, g, vec4(best * pc.scale, low, 0.0));
+}

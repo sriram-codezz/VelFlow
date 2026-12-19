@@ -1,0 +1,64 @@
+#version 450
+// Builds the motion field at time t between the two source pictures, choosing
+// for each 8x8 block the candidate that best joins both.
+// Output: xy = motion from previous to current, z = match error,
+//         w = occlusion (-1: only in previous, +1: only in current).
+// SPDX-License-Identifier: LGPL-2.1-or-later
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 2) uniform sampler2D prev;  // half size
+layout(binding = 3) uniform sampler2D cur;
+layout(binding = 4) uniform sampler2D fwd;
+layout(binding = 5) uniform sampler2D bwd;
+layout(binding = 8) uniform writeonly image2D dst;
+layout(push_constant) uniform PC { float t; } pc;
+
+vec2 center, texel;
+ivec2 top;
+vec4 best = vec4(0.0);
+float low = 1e9;
+
+vec2 forwardAt(vec2 p)  { return  texelFetch(fwd, clamp(ivec2(floor(p / 8.0)), ivec2(0), top), 0).xy; }
+vec2 backwardAt(vec2 p) { return -texelFetch(bwd, clamp(ivec2(floor(p / 8.0)), ivec2(0), top), 0).xy; }
+
+void consider(vec2 v)
+{
+    vec2 a = center - pc.t * v, b = center + (1.0 - pc.t) * v;
+    float s = 0.0;
+    for (int i = 0; i < 16; i++) {
+        vec2 o = vec2(i & 3, i >> 2) * 4.0 - 6.0;
+        s += abs(textureLod(prev, (a + o) * texel, 0.0).r
+               - textureLod(cur,  (b + o) * texel, 0.0).r);
+    }
+    s /= 16.0;
+    // True motion agrees with the searched fields where it starts and lands
+    float e1 = min(distance(v, forwardAt(a)), 16.0);
+    float e2 = min(distance(v, backwardAt(b)), 16.0);
+    float c = s + 0.003 * min(e1, e2) + 0.0005 * max(e1, e2);
+    if (c < low) {
+        low = c;
+        best = vec4(v, s, clamp((e1 - e2) / 8.0, -1.0, 1.0));
+    }
+}
+
+void main()
+{
+    ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(g, imageSize(dst))))
+        return;
+    top = textureSize(fwd, 0) - 1;
+    texel = 0.5 / vec2(textureSize(prev, 0));
+    center = vec2(g) * 8.0 + 4.0;
+
+    vec2 f = forwardAt(center), b = backwardAt(center);
+    consider(f);
+    consider(b);
+    consider(forwardAt(center - pc.t * f));
+    consider(backwardAt(center + (1.0 - pc.t) * b));
+    consider(vec2(0.0));
+    for (int i = 0; i < 4 && low > 0.003; i++) {
+        vec2 o = (i < 2 ? vec2(i * 2 - 1, 0) : vec2(0, i * 2 - 5)) * 16.0;
+        consider(forwardAt(center + o));
+        consider(backwardAt(center + o));
+    }
+    imageStore(dst, g, best);
+}

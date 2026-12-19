@@ -1,0 +1,114 @@
+#version 450
+// Works out the colour processing (HDR to SDR, or the picture controls) once
+// for a grid of input colours. The import shader then only looks it up.
+// Input and output are gamma-encoded RGB.
+// SPDX-License-Identifier: LGPL-2.1-or-later
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 8) uniform writeonly image3D dst;
+
+layout(push_constant) uniform PC {
+    int mode;         // 1 SDR, 2 PQ, 3 HLG
+    float peak;       // source peak, nits
+    float target;     // SDR white, nits
+    float exposure;   // linear gain
+    float contrast;
+    float saturation;
+    float shadows;
+    float look;       // HDR look strength
+    float top;        // highest input value in the table
+} pc;
+
+const float m1 = 0.1593017578125, m2 = 78.84375;
+const float c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+
+vec3 pqToNits(vec3 e)
+{
+    vec3 p = pow(clamp(e, 0.0, 1.0), vec3(1.0 / m2));
+    return 10000.0 * pow(max(p - c1, 0.0) / (c2 - c3 * p), vec3(1.0 / m1));
+}
+
+float nitsToPq(float n)
+{
+    float p = pow(clamp(n / 10000.0, 0.0, 1.0), m1);
+    return pow((c1 + c2 * p) / (1.0 + c3 * p), m2);
+}
+
+vec3 hlgToNits(vec3 e)
+{
+    e = clamp(e, 0.0, 1.0);
+    vec3 s = mix(e * e / 3.0,
+                 (exp((e - 0.55991073) / 0.17883277) + 0.28466892) / 12.0,
+                 greaterThan(e, vec3(0.5)));
+    float y = dot(s, vec3(0.2627, 0.6780, 0.0593));
+    float gamma = 1.2 + 0.42 * log(pc.peak / 1000.0) / log(10.0);
+    return pc.peak * pow(max(y, 1e-6), gamma - 1.0) * s;
+}
+
+// ITU-R BT.2390 tone curve, in PQ space
+float toneCurve(float nits)
+{
+    float top = nitsToPq(pc.peak);
+    float e = min(nitsToPq(nits) / top, 1.0);
+    float m = nitsToPq(pc.target) / top;
+    if (m >= 1.0)
+        return min(nits, pc.target);
+    float ks = 1.5 * m - 0.5;
+    if (e > ks) {
+        float t = (e - ks) / (1.0 - ks), t2 = t * t, t3 = t2 * t;
+        e = (2.0 * t3 - 3.0 * t2 + 1.0) * ks
+          + (t3 - 2.0 * t2 + t) * (1.0 - ks)
+          + (3.0 * t2 - 2.0 * t3) * m;
+    }
+    return min(pqToNits(vec3(e * top)).x, pc.target);
+}
+
+vec3 toneMap(vec3 nits)
+{
+    nits = max(nits * pc.exposure, 0.0);
+    float l = max(nits.r, max(nits.g, nits.b));
+    if (l > 0.0)
+        nits *= toneCurve(l) / l;
+    vec3 c = nits / pc.target;
+    // BT.2020 to BT.709 primaries
+    c = vec3(dot(c, vec3( 1.660491, -0.587641, -0.072850)),
+             dot(c, vec3(-0.124550,  1.132900, -0.008349)),
+             dot(c, vec3(-0.018151, -0.100579,  1.118730)));
+    // Pull out-of-gamut colours towards grey instead of clipping the hue
+    float y = clamp(dot(c, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    float lo = min(c.r, min(c.g, c.b)), hi = max(c.r, max(c.g, c.b));
+    float s = 1.0;
+    if (lo < 0.0) s = min(s, y / max(y - lo, 1e-6));
+    if (hi > 1.0) s = min(s, (1.0 - y) / max(hi - y, 1e-6));
+    return pow(clamp(mix(vec3(y), c, s), 0.0, 1.0), vec3(1.0 / 2.2));
+}
+
+// User controls, on gamma-encoded RGB. Neutral settings change nothing.
+vec3 grade(vec3 c)
+{
+    vec3 k = vec3(0.2126, 0.7152, 0.0722);
+    float y = clamp(dot(c, k), 0.0, 1.0);
+    float n = y;
+    n += pc.shadows * 0.5 * n * (1.0 - n) * (1.0 - n) * (1.0 - n) * 4.0;
+    float contrast = pc.contrast + 0.25 * pc.look;
+    n = clamp(n, 0.0, 1.0);
+    n += (contrast - 1.0) * (n - 0.5) * 4.0 * n * (1.0 - n);
+    n += pc.look * 0.12 * smoothstep(0.55, 0.95, n) * (1.0 - n) * 2.0;
+    n = clamp(n, 0.0, 1.0);
+    if (y > 1e-4)
+        c *= n / y;
+    float hi = max(c.r, max(c.g, c.b)), lo = min(c.r, min(c.g, c.b));
+    float sat = hi > 1e-4 ? (hi - lo) / hi : 0.0;
+    float gain = pc.saturation * (1.0 + 0.35 * pc.look * (1.0 - sat));
+    return clamp(mix(vec3(dot(c, k)), c, gain), 0.0, 1.0);
+}
+
+void main()
+{
+    ivec3 p = ivec3(gl_GlobalInvocationID);
+    vec3 rgb = vec3(p) / vec3(imageSize(dst) - 1) * pc.top;
+    if (pc.mode == 2)
+        rgb = toneMap(pqToNits(rgb));
+    else if (pc.mode == 3)
+        rgb = toneMap(hlgToNits(rgb));
+    imageStore(dst, p, vec4(grade(rgb), 1.0));
+}

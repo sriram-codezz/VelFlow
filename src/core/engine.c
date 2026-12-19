@@ -1,0 +1,1087 @@
+/* GPU engine, see engine.h.
+ * SPDX-License-Identifier: LGPL-2.1-or-later */
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#ifdef _WIN32
+# include <windows.h>
+#else
+# include <dlfcn.h>
+#endif
+
+#include "engine.h"
+
+#include "import.h"
+#include "lut.h"
+#include "direct.h"
+#include "down.h"
+#include "search.h"
+#include "median.h"
+#include "project.h"
+#include "warp.h"
+
+#define MAX_LEVELS 6
+#define LUT_SIZE 64
+#define TIMEOUT_NS 1000000000ull
+
+#define INSTANCE_FUNCS(F) \
+    F(DestroyInstance) F(EnumeratePhysicalDevices) \
+    F(GetPhysicalDeviceProperties) F(GetPhysicalDeviceFeatures) \
+    F(GetPhysicalDeviceMemoryProperties) F(GetPhysicalDeviceFormatProperties) \
+    F(GetPhysicalDeviceQueueFamilyProperties) F(CreateDevice) \
+    F(EnumerateDeviceExtensionProperties) F(GetDeviceProcAddr)
+
+#define DEVICE_FUNCS(F) \
+    F(DestroyDevice) F(GetDeviceQueue) F(DeviceWaitIdle) \
+    F(CreateBuffer) F(DestroyBuffer) F(GetBufferMemoryRequirements) \
+    F(BindBufferMemory) F(CreateImage) F(DestroyImage) \
+    F(GetImageMemoryRequirements) F(BindImageMemory) \
+    F(CreateImageView) F(DestroyImageView) F(AllocateMemory) F(FreeMemory) \
+    F(MapMemory) F(InvalidateMappedMemoryRanges) F(CreateSampler) \
+    F(DestroySampler) F(CreateDescriptorSetLayout) \
+    F(DestroyDescriptorSetLayout) F(CreatePipelineLayout) \
+    F(DestroyPipelineLayout) F(CreateShaderModule) F(DestroyShaderModule) \
+    F(CreateComputePipelines) F(DestroyPipeline) F(CreateDescriptorPool) \
+    F(DestroyDescriptorPool) F(AllocateDescriptorSets) \
+    F(UpdateDescriptorSets) F(CreateCommandPool) F(DestroyCommandPool) \
+    F(AllocateCommandBuffers) F(BeginCommandBuffer) F(EndCommandBuffer) \
+    F(CmdPipelineBarrier) F(CmdBindPipeline) F(CmdBindDescriptorSets) \
+    F(CmdPushConstants) F(CmdDispatch) F(CreateFence) F(DestroyFence) \
+    F(CreateQueryPool) F(DestroyQueryPool) F(CmdResetQueryPool) \
+    F(CmdWriteTimestamp) F(GetQueryPoolResults) \
+    F(ResetFences) F(WaitForFences) F(QueueSubmit)
+
+enum { P_LUT, P_DIRECT, P_IMPORT, P_DOWN, P_SEARCH, P_MEDIAN, P_PROJECT, P_WARP, P_COUNT };
+
+struct image { VkImage img; VkDeviceMemory mem; VkImageView view; int w, h; };
+struct buffer { VkBuffer buf; VkDeviceMemory mem; uint8_t *map; bool coherent; };
+
+struct lut_pc
+{
+    int32_t mode;
+    float peak, target, exposure, contrast, saturation, shadows, look;
+    float top;
+};
+struct import_pc
+{
+    int32_t size[2], pitch[2], chroma[2];
+    int32_t wide, shift, semiplanar;
+    float maxcode;
+    int32_t color;
+    float to8, src[2], dst[2];
+    int32_t fullrange;
+    float top;
+    int32_t base;                       /* direct only */
+};
+struct search_pc { float scale; int32_t coarsest, radius; float lambda; };
+struct warp_pc
+{
+    int32_t size[2], offset[2];
+    int32_t pitch, chroma, semiplanar, wide, shift;
+    float maxcode, t;
+    int32_t copy, fast, drawn;
+};
+
+struct engine
+{
+    struct engine_config cfg;
+    void *lib;
+#define DECLARE(name) PFN_vk##name name;
+    INSTANCE_FUNCS(DECLARE)
+    DEVICE_FUNCS(DECLARE)
+#undef DECLARE
+
+    VkInstance instance;
+    VkPhysicalDevice gpu;
+    VkPhysicalDeviceMemoryProperties memory;
+    char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+    uint32_t family;
+    VkDevice dev;
+    VkQueue queue;
+
+    VkSampler sampler;
+    VkDescriptorSetLayout set_layout;
+    VkPipelineLayout layout;
+    VkPipeline pipe[P_COUNT];
+    VkDescriptorPool sets;
+    VkCommandPool cmds;
+    VkCommandBuffer cmd;
+    VkFence fence;
+    bool pending;                       /* a submission may still be running */
+
+    /* Byte layout shared by the input buffer and each output */
+    int planes, bps;
+    int row[3], lines[3], stride[3], offset[3];
+    size_t frame_size;
+    struct buffer in, out;
+
+    int levels;
+    struct image lut;
+    struct image y[2], uv[2];           /* per slot */
+    struct image pyr[2][MAX_LEVELS + 1];
+    struct image raw[2][MAX_LEVELS + 1], mv[2][MAX_LEVELS + 1]; /* fwd, bwd */
+    struct image field_raw, field;
+
+    /* Indexed by the slot that holds the current picture */
+    VkDescriptorSet s_lut, s_import[2], s_down[2][MAX_LEVELS + 1];
+    VkDescriptorSet s_search[2][2][MAX_LEVELS + 1], s_median[2][MAX_LEVELS + 1];
+    VkDescriptorSet s_project[2], s_field, s_warp[2];
+
+    int slot;
+    int pushed;                         /* pictures seen, up to 2 */
+    bool fresh, fast, searched;
+    double last_ms;
+#ifdef ENGINE_PROFILE
+    VkQueryPool queries;
+    int marks, kind[256];
+    double spent[P_COUNT];
+    int calls;
+#endif
+};
+
+static void say(engine_t *e, const char *msg)
+{
+    if (e->cfg.log != NULL)
+        e->cfg.log(e->cfg.opaque, msg);
+}
+
+static double now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
+
+static PFN_vkGetInstanceProcAddr load_vulkan(engine_t *e)
+{
+#ifdef _WIN32
+    e->lib = (void *)LoadLibraryA("vulkan-1.dll");
+    return e->lib == NULL ? NULL : (PFN_vkGetInstanceProcAddr)(void *)
+           GetProcAddress((HMODULE)e->lib, "vkGetInstanceProcAddr");
+#else
+# ifdef __APPLE__
+    static const char *const names[] = { "libvulkan.1.dylib", "libMoltenVK.dylib" };
+# else
+    static const char *const names[] = { "libvulkan.so.1", "libvulkan.so" };
+# endif
+    for (int i = 0; i < 2 && e->lib == NULL; i++)
+        e->lib = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
+    return e->lib == NULL ? NULL : (PFN_vkGetInstanceProcAddr)
+           dlsym(e->lib, "vkGetInstanceProcAddr");
+#endif
+}
+
+static bool format_ok(engine_t *e, VkPhysicalDevice gpu, VkFormat format)
+{
+    const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT
+        | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT
+        | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    VkFormatProperties p;
+    e->GetPhysicalDeviceFormatProperties(gpu, format, &p);
+    return (p.optimalTilingFeatures & need) == need;
+}
+
+static VkFormat luma_format(const engine_t *e)
+{
+    return e->bps == 2 ? VK_FORMAT_R16_UNORM : VK_FORMAT_R8_UNORM;
+}
+
+static VkFormat chroma_format(const engine_t *e)
+{
+    return e->bps == 2 ? VK_FORMAT_R16G16_UNORM : VK_FORMAT_R8G8_UNORM;
+}
+
+static bool open_device(engine_t *e)
+{
+    PFN_vkGetInstanceProcAddr gipa = load_vulkan(e);
+    if (gipa == NULL)
+    {
+        say(e, "Vulkan is not installed");
+        return false;
+    }
+    PFN_vkCreateInstance create =
+        (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
+    if (create == NULL)
+        return false;
+
+    const VkApplicationInfo app = {
+        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .pApplicationName = "smooth", .apiVersion = VK_API_VERSION_1_0,
+    };
+    VkInstanceCreateInfo ici = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &app,
+    };
+#ifdef __APPLE__
+    static const char *const portability[] = { "VK_KHR_portability_enumeration" };
+    ici.flags = 0x1; /* VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR */
+    ici.enabledExtensionCount = 1;
+    ici.ppEnabledExtensionNames = portability;
+    if (create(&ici, NULL, &e->instance) != VK_SUCCESS)
+    {   /* MoltenVK without the loader does not need the extension */
+        ici.flags = 0;
+        ici.enabledExtensionCount = 0;
+        e->instance = VK_NULL_HANDLE;
+    }
+#endif
+    if (e->instance == VK_NULL_HANDLE
+     && create(&ici, NULL, &e->instance) != VK_SUCCESS)
+    {
+        e->instance = VK_NULL_HANDLE;
+        say(e, "cannot start Vulkan");
+        return false;
+    }
+
+#define LOAD(name) \
+    if ((e->name = (PFN_vk##name)gipa(e->instance, "vk" #name)) == NULL) \
+        return false;
+    INSTANCE_FUNCS(LOAD)
+#undef LOAD
+
+    VkPhysicalDevice gpus[16];
+    uint32_t n = 16;
+    VkResult res = e->EnumeratePhysicalDevices(e->instance, &n, gpus);
+    if (res != VK_SUCCESS && res != VK_INCOMPLETE)
+        return false;
+
+    int best = 0;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        VkPhysicalDeviceProperties p;
+        VkPhysicalDeviceFeatures f;
+        e->GetPhysicalDeviceProperties(gpus[i], &p);
+        e->GetPhysicalDeviceFeatures(gpus[i], &f);
+
+        /* Software renderers are far too slow */
+        int score = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3
+                  : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2
+                  : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU ? 1 : 0;
+        if (score <= best || !f.shaderStorageImageWriteWithoutFormat
+         || !format_ok(e, gpus[i], luma_format(e))
+         || !format_ok(e, gpus[i], chroma_format(e))
+         || !format_ok(e, gpus[i], VK_FORMAT_R8_UNORM)
+         || !format_ok(e, gpus[i], VK_FORMAT_R16G16B16A16_SFLOAT)
+         || p.limits.maxImageDimension2D < (uint32_t)e->cfg.width
+         || p.limits.maxImageDimension2D < (uint32_t)e->cfg.height)
+            continue;
+
+        VkQueueFamilyProperties q[16];
+        uint32_t qn = 16;
+        e->GetPhysicalDeviceQueueFamilyProperties(gpus[i], &qn, q);
+        int family = -1;
+        for (uint32_t j = 0; j < qn; j++)
+        {
+            if (!(q[j].queueFlags & VK_QUEUE_COMPUTE_BIT))
+                continue;
+            /* A compute-only queue does not wait behind the display */
+            if (family < 0 || !(q[j].queueFlags & VK_QUEUE_GRAPHICS_BIT))
+                family = j;
+        }
+        if (family < 0)
+            continue;
+        best = score;
+        e->gpu = gpus[i];
+        e->family = family;
+        memcpy(e->name, p.deviceName, sizeof(e->name));
+    }
+    if (best == 0)
+    {
+        say(e, "no suitable GPU found");
+        return false;
+    }
+    e->GetPhysicalDeviceMemoryProperties(e->gpu, &e->memory);
+
+    const char *exts[1];
+    uint32_t ext_count = 0;
+    uint32_t xn = 0;
+    e->EnumerateDeviceExtensionProperties(e->gpu, NULL, &xn, NULL);
+    VkExtensionProperties *x = calloc(xn + 1, sizeof(*x));
+    if (x == NULL)
+        return false;
+    e->EnumerateDeviceExtensionProperties(e->gpu, NULL, &xn, x);
+    for (uint32_t i = 0; i < xn; i++)
+        if (!strcmp(x[i].extensionName, "VK_KHR_portability_subset"))
+            exts[ext_count++] = "VK_KHR_portability_subset";
+    free(x);
+
+    const float priority = 1.f;
+    const VkDeviceQueueCreateInfo qci = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = e->family, .queueCount = 1,
+        .pQueuePriorities = &priority,
+    };
+    const VkPhysicalDeviceFeatures features = {
+        .shaderStorageImageWriteWithoutFormat = VK_TRUE,
+    };
+    const VkDeviceCreateInfo dci = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
+        .enabledExtensionCount = ext_count, .ppEnabledExtensionNames = exts,
+        .pEnabledFeatures = &features,
+    };
+    if (e->CreateDevice(e->gpu, &dci, NULL, &e->dev) != VK_SUCCESS)
+    {
+        e->dev = VK_NULL_HANDLE;
+        return false;
+    }
+#define LOAD(name) \
+    if ((e->name = (PFN_vk##name)e->GetDeviceProcAddr(e->dev, "vk" #name)) == NULL) \
+        return false;
+    DEVICE_FUNCS(LOAD)
+#undef LOAD
+    e->GetDeviceQueue(e->dev, e->family, 0, &e->queue);
+    return true;
+}
+
+static int find_memory(engine_t *e, uint32_t types, VkMemoryPropertyFlags want)
+{
+    for (uint32_t i = 0; i < e->memory.memoryTypeCount; i++)
+        if ((types >> i & 1)
+         && (e->memory.memoryTypes[i].propertyFlags & want) == want)
+            return i;
+    return -1;
+}
+
+static bool allocate(engine_t *e, const VkMemoryRequirements *req, int type,
+                     VkDeviceMemory *mem)
+{
+    const VkMemoryAllocateInfo ai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = req->size, .memoryTypeIndex = type,
+    };
+    return type >= 0 && e->AllocateMemory(e->dev, &ai, NULL, mem) == VK_SUCCESS;
+}
+
+static bool make_buffer(engine_t *e, struct buffer *b, size_t size, bool readback)
+{
+    const VkBufferCreateInfo ci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+    };
+    if (e->CreateBuffer(e->dev, &ci, NULL, &b->buf) != VK_SUCCESS)
+        return false;
+
+    VkMemoryRequirements req;
+    e->GetBufferMemoryRequirements(e->dev, b->buf, &req);
+    const VkMemoryPropertyFlags visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    const VkMemoryPropertyFlags coherent = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    int type = -1;
+    if (readback) /* reading uncached memory is extremely slow */
+    {
+        type = find_memory(e, req.memoryTypeBits, visible | coherent
+                                        | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (type < 0)
+            type = find_memory(e, req.memoryTypeBits,
+                               visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    }
+    if (type < 0)
+        type = find_memory(e, req.memoryTypeBits, visible | coherent);
+    if (!allocate(e, &req, type, &b->mem))
+        return false;
+    b->coherent = e->memory.memoryTypes[type].propertyFlags & coherent;
+
+    void *map;
+    if (e->BindBufferMemory(e->dev, b->buf, b->mem, 0) != VK_SUCCESS
+     || e->MapMemory(e->dev, b->mem, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS)
+        return false;
+    b->map = map;
+    return true;
+}
+
+static bool make_volume(engine_t *e, struct image *im, int w, int h, int depth,
+                        VkFormat f)
+{
+    const VkImageCreateInfo ci = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = depth > 1 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
+        .format = f, .extent = { w, h, depth },
+        .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
+    };
+    im->w = w;
+    im->h = h;
+    if (e->CreateImage(e->dev, &ci, NULL, &im->img) != VK_SUCCESS)
+        return false;
+    VkMemoryRequirements req;
+    e->GetImageMemoryRequirements(e->dev, im->img, &req);
+    int type = find_memory(e, req.memoryTypeBits,
+                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (type < 0)
+        type = find_memory(e, req.memoryTypeBits, 0);
+    if (!allocate(e, &req, type, &im->mem)
+     || e->BindImageMemory(e->dev, im->img, im->mem, 0) != VK_SUCCESS)
+        return false;
+    const VkImageViewCreateInfo vi = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = im->img,
+        .viewType = depth > 1 ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D,
+        .format = f,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+    };
+    return e->CreateImageView(e->dev, &vi, NULL, &im->view) == VK_SUCCESS;
+}
+
+static bool make_image(engine_t *e, struct image *im, int w, int h, VkFormat f)
+{
+    return make_volume(e, im, w, h, 1, f);
+}
+
+static bool make_pipeline(engine_t *e, int index, const uint32_t *code, size_t size)
+{
+    const VkShaderModuleCreateInfo mi = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = size, .pCode = code,
+    };
+    VkShaderModule mod;
+    if (e->CreateShaderModule(e->dev, &mi, NULL, &mod) != VK_SUCCESS)
+        return false;
+    const VkComputePipelineCreateInfo ci = {
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = mod, .pName = "main",
+        },
+        .layout = e->layout,
+    };
+    VkResult res = e->CreateComputePipelines(e->dev, VK_NULL_HANDLE, 1, &ci,
+                                             NULL, &e->pipe[index]);
+    e->DestroyShaderModule(e->dev, mod, NULL);
+    return res == VK_SUCCESS;
+}
+
+/* Bindings: 0, 1 buffers; 2 to 6 sampled images; 8, 9 written images */
+static bool make_set(engine_t *e, VkDescriptorSet *set, const struct buffer *b0,
+                     const struct buffer *b1, const struct image *const in[5],
+                     const struct image *w0, const struct image *w1)
+{
+    const VkDescriptorSetAllocateInfo ai = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = e->sets, .descriptorSetCount = 1,
+        .pSetLayouts = &e->set_layout,
+    };
+    if (e->AllocateDescriptorSets(e->dev, &ai, set) != VK_SUCCESS)
+        return false;
+
+    VkWriteDescriptorSet w[9];
+    VkDescriptorBufferInfo bi[2];
+    VkDescriptorImageInfo ii[7];
+    const struct buffer *bufs[2] = { b0, b1 };
+    const struct image *outs[2] = { w0, w1 };
+    int n = 0, k = 0;
+
+    for (int i = 0; i < 2; i++)
+    {
+        if (bufs[i] == NULL)
+            continue;
+        bi[i] = (VkDescriptorBufferInfo){ bufs[i]->buf, 0, VK_WHOLE_SIZE };
+        w[n++] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = *set,
+            .dstBinding = i, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .pBufferInfo = &bi[i],
+        };
+    }
+    for (int i = 0; i < 7; i++)
+    {
+        const struct image *im = i < 5 ? (in != NULL ? in[i] : NULL) : outs[i - 5];
+        if (im == NULL)
+            continue;
+        ii[k] = (VkDescriptorImageInfo){
+            i < 5 ? e->sampler : VK_NULL_HANDLE, im->view, VK_IMAGE_LAYOUT_GENERAL,
+        };
+        w[n++] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = *set,
+            .dstBinding = i < 5 ? 2 + i : 3 + i, .descriptorCount = 1,
+            .descriptorType = i < 5 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                                    : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            .pImageInfo = &ii[k++],
+        };
+    }
+    e->UpdateDescriptorSets(e->dev, n, w, 0, NULL);
+    return true;
+}
+
+static bool make_objects(engine_t *e)
+{
+    const VkSamplerCreateInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+    };
+    if (e->CreateSampler(e->dev, &si, NULL, &e->sampler) != VK_SUCCESS)
+        return false;
+
+    VkDescriptorSetLayoutBinding b[9];
+    for (int i = 0; i < 9; i++)
+        b[i] = (VkDescriptorSetLayoutBinding){
+            .binding = i < 7 ? i : i + 1, .descriptorCount = 1,
+            .descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                            : i < 7 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                                    : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        };
+    const VkDescriptorSetLayoutCreateInfo li = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = 9, .pBindings = b,
+    };
+    if (e->CreateDescriptorSetLayout(e->dev, &li, NULL, &e->set_layout) != VK_SUCCESS)
+        return false;
+
+    const VkPushConstantRange range = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 128 };
+    const VkPipelineLayoutCreateInfo pi = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1, .pSetLayouts = &e->set_layout,
+        .pushConstantRangeCount = 1, .pPushConstantRanges = &range,
+    };
+    if (e->CreatePipelineLayout(e->dev, &pi, NULL, &e->layout) != VK_SUCCESS)
+        return false;
+
+    if (!make_pipeline(e, P_LUT, lut_spv, sizeof(lut_spv))
+     || !make_pipeline(e, P_DIRECT, direct_spv, sizeof(direct_spv))
+     || !make_pipeline(e, P_IMPORT, import_spv, sizeof(import_spv))
+     || !make_pipeline(e, P_WARP, warp_spv, sizeof(warp_spv)))
+        return false;
+    if (e->cfg.interpolate
+     && (!make_pipeline(e, P_DOWN, down_spv, sizeof(down_spv))
+      || !make_pipeline(e, P_SEARCH, search_spv, sizeof(search_spv))
+      || !make_pipeline(e, P_MEDIAN, median_spv, sizeof(median_spv))
+      || !make_pipeline(e, P_PROJECT, project_spv, sizeof(project_spv))))
+        return false;
+
+    enum { SETS = 80 };
+    const VkDescriptorPoolSize ps[] = {
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SETS * 2 },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SETS * 5 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, SETS * 2 },
+    };
+    const VkDescriptorPoolCreateInfo di = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = SETS, .poolSizeCount = 3, .pPoolSizes = ps,
+    };
+    const VkCommandPoolCreateInfo ci = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+        .queueFamilyIndex = e->family,
+    };
+    const VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    if (e->CreateDescriptorPool(e->dev, &di, NULL, &e->sets) != VK_SUCCESS
+     || e->CreateCommandPool(e->dev, &ci, NULL, &e->cmds) != VK_SUCCESS
+     || e->CreateFence(e->dev, &fi, NULL, &e->fence) != VK_SUCCESS)
+        return false;
+    const VkCommandBufferAllocateInfo ai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = e->cmds, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1,
+    };
+    return e->AllocateCommandBuffers(e->dev, &ai, &e->cmd) == VK_SUCCESS;
+}
+
+static int half(int v, int times)
+{
+    while (times-- > 0)
+        v = (v + 1) / 2;
+    return v;
+}
+
+static bool make_resources(engine_t *e)
+{
+    const int w = e->cfg.width, h = e->cfg.height;
+    const int cw = half(w, 1), ch = half(h, 1);
+    const VkFormat field_format = VK_FORMAT_R16G16B16A16_SFLOAT;
+
+    if (!make_buffer(e, &e->in, e->frame_size, false)
+     || !make_buffer(e, &e->out, e->frame_size * ENGINE_MAX_OUT, true))
+        return false;
+
+    /* The coarsest level is about 35 to 45 lines tall */
+    e->levels = 2;
+    while (e->levels < MAX_LEVELS && half(h < w ? h : w, e->levels) > 48)
+        e->levels++;
+
+    if (!make_volume(e, &e->lut, LUT_SIZE, LUT_SIZE, LUT_SIZE, field_format))
+        return false;
+    for (int s = 0; s < 2; s++)
+    {
+        if (!make_image(e, &e->y[s], w, h, luma_format(e))
+         || !make_image(e, &e->uv[s], cw, ch, chroma_format(e)))
+            return false;
+        for (int k = 1; e->cfg.interpolate && k <= e->levels; k++)
+        {
+            const int lw = half(w, k), lh = half(h, k);
+            if (!make_image(e, &e->pyr[s][k], lw, lh, VK_FORMAT_R8_UNORM)
+             || !make_image(e, &e->raw[s][k], half(lw, 2), half(lh, 2), field_format)
+             || !make_image(e, &e->mv[s][k], half(lw, 2), half(lh, 2), field_format))
+                return false;
+        }
+    }
+    /* Always present, as the warp shader refers to it */
+    if (!make_image(e, &e->field_raw, half(w, 3), half(h, 3), field_format)
+     || !make_image(e, &e->field, half(w, 3), half(h, 3), field_format))
+        return false;
+
+#define IN(...) (const struct image *const [5]){ __VA_ARGS__ }
+    for (int s = 0; s < 2; s++)
+    {
+        const int p = !s;
+        if (!make_set(e, &e->s_import[s], &e->in, &e->out, IN(&e->lut),
+                      &e->y[s], &e->uv[s])
+         || !make_set(e, &e->s_warp[s], NULL, &e->out,
+                      IN(&e->y[p], &e->y[s], &e->uv[p], &e->uv[s], &e->field),
+                      NULL, NULL))
+            return false;
+        if (!e->cfg.interpolate)
+            continue;
+        for (int k = 1; k <= e->levels; k++)
+        {
+            if (!make_set(e, &e->s_down[s][k], NULL, NULL,
+                          IN(k == 1 ? &e->y[s] : &e->pyr[s][k - 1]),
+                          &e->pyr[s][k], NULL)
+             || !make_set(e, &e->s_median[s][k], NULL, NULL,
+                          IN(&e->raw[s][k]), &e->mv[s][k], NULL))
+                return false;
+            for (int d = 0; d < 2; d++)
+                if (!make_set(e, &e->s_search[s][d][k], NULL, NULL,
+                              IN(&e->pyr[d ? s : p][k], &e->pyr[d ? p : s][k],
+                                 &e->mv[d][k < e->levels ? k + 1 : k]),
+                              &e->raw[d][k], NULL))
+                    return false;
+        }
+        if (!make_set(e, &e->s_project[s], NULL, NULL,
+                      IN(&e->pyr[p][1], &e->pyr[s][1], &e->mv[0][1], &e->mv[1][1]),
+                      &e->field_raw, NULL))
+            return false;
+    }
+    return make_set(e, &e->s_lut, NULL, NULL, NULL, &e->lut, NULL)
+        && make_set(e, &e->s_field, NULL, NULL, IN(&e->field_raw), &e->field, NULL);
+#undef IN
+}
+
+engine_t *engine_new(const struct engine_config *cfg)
+{
+    if (cfg->width < 64 || cfg->height < 64 || cfg->bits < 8 || cfg->bits > 16)
+        return NULL;
+    engine_t *e = calloc(1, sizeof(*e));
+    if (e == NULL)
+        return NULL;
+    e->cfg = *cfg;
+    e->fresh = true;
+    e->bps = cfg->bits > 8 ? 2 : 1;
+    e->planes = cfg->semiplanar ? 2 : 3;
+
+    const int cw = half(cfg->width, 1), ch = half(cfg->height, 1);
+    for (int i = 0; i < e->planes; i++)
+    {
+        e->row[i] = (i == 0 ? cfg->width : cfg->semiplanar ? cw * 2 : cw) * e->bps;
+        e->lines[i] = i == 0 ? cfg->height : ch;
+        e->stride[i] = (e->row[i] + 63) & ~63;
+        e->offset[i] = e->frame_size;
+        e->frame_size += (size_t)e->stride[i] * e->lines[i];
+    }
+
+    if (!open_device(e) || !make_objects(e) || !make_resources(e))
+    {
+        engine_delete(e);
+        return NULL;
+    }
+    return e;
+}
+
+static void free_image(engine_t *e, struct image *im)
+{
+    if (im->view) e->DestroyImageView(e->dev, im->view, NULL);
+    if (im->img)  e->DestroyImage(e->dev, im->img, NULL);
+    if (im->mem)  e->FreeMemory(e->dev, im->mem, NULL);
+}
+
+static void free_buffer(engine_t *e, struct buffer *b)
+{
+    if (b->buf) e->DestroyBuffer(e->dev, b->buf, NULL);
+    if (b->mem) e->FreeMemory(e->dev, b->mem, NULL);
+}
+
+void engine_delete(engine_t *e)
+{
+    if (e == NULL)
+        return;
+    /* QueueSubmit is loaded last, so everything else is usable if it is set */
+    if (e->dev && e->QueueSubmit)
+    {
+        e->DeviceWaitIdle(e->dev);
+        for (int s = 0; s < 2; s++)
+        {
+            free_image(e, &e->y[s]);
+            free_image(e, &e->uv[s]);
+            for (int k = 0; k <= MAX_LEVELS; k++)
+            {
+                free_image(e, &e->pyr[s][k]);
+                free_image(e, &e->raw[s][k]);
+                free_image(e, &e->mv[s][k]);
+            }
+        }
+        free_image(e, &e->lut);
+        free_image(e, &e->field_raw);
+        free_image(e, &e->field);
+        free_buffer(e, &e->in);
+        free_buffer(e, &e->out);
+        for (int i = 0; i < P_COUNT; i++)
+            if (e->pipe[i]) e->DestroyPipeline(e->dev, e->pipe[i], NULL);
+#ifdef ENGINE_PROFILE
+        if (e->queries)    e->DestroyQueryPool(e->dev, e->queries, NULL);
+#endif
+        if (e->fence)      e->DestroyFence(e->dev, e->fence, NULL);
+        if (e->cmds)       e->DestroyCommandPool(e->dev, e->cmds, NULL);
+        if (e->sets)       e->DestroyDescriptorPool(e->dev, e->sets, NULL);
+        if (e->layout)     e->DestroyPipelineLayout(e->dev, e->layout, NULL);
+        if (e->set_layout) e->DestroyDescriptorSetLayout(e->dev, e->set_layout, NULL);
+        if (e->sampler)    e->DestroySampler(e->dev, e->sampler, NULL);
+    }
+    if (e->dev && e->DestroyDevice)
+        e->DestroyDevice(e->dev, NULL);
+    if (e->instance && e->DestroyInstance)
+        e->DestroyInstance(e->instance, NULL);
+    if (e->lib != NULL)
+#ifdef _WIN32
+        FreeLibrary((HMODULE)e->lib);
+#else
+        dlclose(e->lib);
+#endif
+    free(e);
+}
+
+static void barrier(engine_t *e, VkPipelineStageFlags to, VkAccessFlags access)
+{
+    const VkMemoryBarrier mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = access,
+    };
+    e->CmdPipelineBarrier(e->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, to, 0,
+                          1, &mb, 0, NULL, 0, NULL);
+}
+
+static void sync_shaders(engine_t *e)
+{
+    barrier(e, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+}
+
+/* Covers w x h invocations with groups of gw x 8 */
+static void run3(engine_t *e, int pipe, VkDescriptorSet set, const void *pc,
+                 size_t pc_size, int w, int h, int depth, int gw)
+{
+    e->CmdBindPipeline(e->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, e->pipe[pipe]);
+    e->CmdBindDescriptorSets(e->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, e->layout,
+                             0, 1, &set, 0, NULL);
+    if (pc_size > 0)
+        e->CmdPushConstants(e->cmd, e->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                            pc_size, pc);
+    e->CmdDispatch(e->cmd, (w + gw - 1) / gw, (h + 7) / 8, depth);
+#ifdef ENGINE_PROFILE
+    sync_shaders(e); /* keeps stages apart, so totals are slightly high */
+    e->kind[++e->marks] = pipe;
+    e->CmdWriteTimestamp(e->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                         e->queries, e->marks);
+#endif
+}
+
+static void run(engine_t *e, int pipe, VkDescriptorSet set, const void *pc,
+                size_t pc_size, int w, int h, int gw)
+{
+    run3(e, pipe, set, pc, pc_size, w, h, 1, gw);
+}
+
+#ifdef ENGINE_PROFILE
+static void profile_begin(engine_t *e)
+{
+    if (!e->queries)
+    {
+        const VkQueryPoolCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 256,
+        };
+        e->CreateQueryPool(e->dev, &ci, NULL, &e->queries);
+    }
+    e->marks = 0;
+    e->CmdResetQueryPool(e->cmd, e->queries, 0, 256);
+    e->CmdWriteTimestamp(e->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, e->queries, 0);
+}
+
+static void profile_end(engine_t *e)
+{
+    static const char *const names[] = { "lut", "direct", "import", "down", "search", "median",
+                                         "project", "warp" };
+    uint64_t t[256];
+    VkPhysicalDeviceProperties p;
+    e->GetPhysicalDeviceProperties(e->gpu, &p);
+    e->GetQueryPoolResults(e->dev, e->queries, 0, e->marks + 1, sizeof(t), t, 8,
+                           VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+    for (int i = 1; i <= e->marks; i++)
+        e->spent[e->kind[i]] += (t[i] - t[i - 1]) * p.limits.timestampPeriod / 1e6;
+    if (++e->calls % 100 == 0)
+    {
+        for (int i = 0; i < P_COUNT; i++)
+            fprintf(stderr, "%s %.2f  ", names[i], e->spent[i] / 100);
+        fprintf(stderr, "ms\n");
+        memset(e->spent, 0, sizeof(e->spent));
+    }
+}
+#endif
+
+static void init_layouts(engine_t *e)
+{
+    VkImageMemoryBarrier b[2 * (2 + 3 * (MAX_LEVELS + 1)) + 3];
+    const struct image *all[sizeof(b) / sizeof(b[0])];
+    int n = 0;
+    for (int s = 0; s < 2; s++)
+    {
+        all[n++] = &e->y[s];
+        all[n++] = &e->uv[s];
+        for (int k = 0; k <= MAX_LEVELS; k++)
+        {
+            all[n++] = &e->pyr[s][k];
+            all[n++] = &e->raw[s][k];
+            all[n++] = &e->mv[s][k];
+        }
+    }
+    all[n++] = &e->lut;
+    all[n++] = &e->field_raw;
+    all[n++] = &e->field;
+
+    int m = 0;
+    for (int i = 0; i < n; i++)
+        if (all[i]->img)
+            b[m++] = (VkImageMemoryBarrier){
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = all[i]->img,
+                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+            };
+    e->CmdPipelineBarrier(e->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                          0, NULL, 0, NULL, m, b);
+}
+
+static void set_matrix(float k[2], enum engine_matrix m)
+{
+    k[0] = m == MATRIX_601 ? 0.299f : m == MATRIX_2020 ? 0.2627f : 0.2126f;
+    k[1] = m == MATRIX_601 ? 0.114f : m == MATRIX_2020 ? 0.0593f : 0.0722f;
+}
+
+/* Signal level of the source's peak: the colour table ends there */
+static float table_top(const struct engine_config *c)
+{
+    if (c->color != COLOR_PQ)
+        return 1.f;
+    const double p = pow(c->peak / c->exposure / 10000, 0.1593017578125);
+    const double v = pow((0.8359375 + 18.8515625 * p) / (1 + 18.6875 * p), 78.84375);
+    return v < 1 ? v : 1;
+}
+
+static void record_lut(engine_t *e)
+{
+    const struct engine_config *c = &e->cfg;
+    const struct lut_pc pc = {
+        .mode = c->color, .peak = c->peak, .target = c->target,
+        .exposure = c->exposure, .contrast = c->contrast,
+        .saturation = c->saturation, .shadows = c->shadows, .look = c->look,
+        .top = table_top(c),
+    };
+    run3(e, P_LUT, e->s_lut, &pc, sizeof(pc), LUT_SIZE, LUT_SIZE, LUT_SIZE, 8);
+    sync_shaders(e);
+}
+
+/* Colour-only video goes straight to each of the outputs */
+static void record_import(engine_t *e, int direct_outputs)
+{
+    const struct engine_config *c = &e->cfg;
+    struct import_pc pc = {
+        .size = { c->width, c->height },
+        .pitch = { e->stride[0], e->stride[1] },
+        .chroma = { e->offset[1], e->offset[2] },
+        .wide = e->bps == 2, .shift = c->shift, .semiplanar = c->semiplanar,
+        .maxcode = (1 << c->bits) - 1, .color = c->color != COLOR_COPY,
+        .to8 = (float)((1 << c->bits) - 1) / (1 << (c->bits - 8)),
+        .fullrange = c->full_range, .top = table_top(c),
+    };
+    set_matrix(pc.src, c->src_matrix);
+    set_matrix(pc.dst, c->dst_matrix);
+    for (int i = 0; i < direct_outputs; i++)
+    {
+        pc.base = e->frame_size * i;
+        run(e, P_DIRECT, e->s_import[e->slot], &pc, sizeof(pc),
+            half(c->width, 3), half(c->height, 1), 8);
+    }
+    if (direct_outputs > 0)
+        return;
+    run(e, P_IMPORT, e->s_import[e->slot], &pc, sizeof(pc),
+        half(c->width, 1), half(c->height, 1), 8);
+    sync_shaders(e);
+
+    for (int k = 1; c->interpolate && k <= e->levels; k++)
+    {
+        const struct image *im = &e->pyr[e->slot][k];
+        run(e, P_DOWN, e->s_down[e->slot][k], NULL, 0, im->w, im->h, 8);
+        sync_shaders(e);
+    }
+}
+
+static void record_search(engine_t *e)
+{
+    for (int k = e->levels; k >= 1; k--)
+    {
+        const struct search_pc pc = {
+            .scale = 1 << k, .coarsest = k == e->levels, .radius = 4,
+            .lambda = 0.002f,
+        };
+        const int w = e->raw[0][k].w, h = e->raw[0][k].h;
+        for (int d = 0; d < 2; d++)
+            run(e, P_SEARCH, e->s_search[e->slot][d][k], &pc, sizeof(pc), w, h, 8);
+        sync_shaders(e);
+        for (int d = 0; d < 2; d++)
+            run(e, P_MEDIAN, e->s_median[d][k], NULL, 0, w, h, 8);
+        sync_shaders(e);
+    }
+}
+
+static void record_output(engine_t *e, int index, float t)
+{
+    const struct engine_config *c = &e->cfg;
+    const bool copy = t >= 1.f;
+
+    if (!copy)
+    {
+        sync_shaders(e); /* the previous output may still read the field */
+        run(e, P_PROJECT, e->s_project[e->slot], &t, sizeof(t),
+            e->field.w, e->field.h, 8);
+        sync_shaders(e);
+        run(e, P_MEDIAN, e->s_field, NULL, 0, e->field.w, e->field.h, 8);
+        sync_shaders(e);
+    }
+    for (int i = 0; i < 2; i++)
+    {
+        const int base = e->frame_size * index;
+        struct warp_pc pc = {
+            .size = { half(c->width, i), half(c->height, i) },
+            .offset = { (base + e->offset[i]) / 4, (base + e->offset[2]) / 4 },
+            .pitch = e->stride[i] / 4, .chroma = i, .semiplanar = c->semiplanar,
+            .wide = e->bps == 2, .shift = c->shift,
+            .maxcode = (1 << c->bits) - 1, .t = t, .copy = copy,
+            .fast = e->fast, .drawn = e->cfg.drawn,
+        };
+        run(e, P_WARP, e->s_warp[e->slot], &pc, sizeof(pc),
+            half(pc.size[0], 2), pc.size[1], 16);
+    }
+}
+
+static void copy_rows(uint8_t *dst, int dst_pitch, const uint8_t *src,
+                      int src_pitch, int row, int lines)
+{
+    for (int y = 0; y < lines; y++)
+        memcpy(dst + (size_t)y * dst_pitch, src + (size_t)y * src_pitch, row);
+}
+
+bool engine_process(engine_t *e, const struct engine_frame *in, int count,
+                    const float *times, const struct engine_frame *out)
+{
+    const double start = now_ms();
+
+    if (count > ENGINE_MAX_OUT || e->pending)
+        return false;
+
+    for (int i = 0; in != NULL && i < e->planes; i++)
+        copy_rows(e->in.map + e->offset[i], e->stride[i], in->plane[i],
+                  in->pitch[i], e->row[i], e->lines[i]);
+    if (in != NULL)
+    {
+        e->slot = !e->slot;
+        e->searched = false;
+        if (e->pushed < 2)
+            e->pushed++;
+    }
+    else if (e->pushed == 0)
+        return false;
+
+    const VkCommandBufferBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    if (e->BeginCommandBuffer(e->cmd, &bi) != VK_SUCCESS)
+        return false;
+    if (e->fresh)
+        init_layouts(e);
+#ifdef ENGINE_PROFILE
+    profile_begin(e);
+#endif
+    if (e->fresh && e->cfg.color != COLOR_COPY)
+        record_lut(e);
+    const bool direct = in != NULL && !e->cfg.interpolate
+                     && e->cfg.color != COLOR_COPY;
+    if (in != NULL)
+        record_import(e, direct ? count : 0);
+
+    bool moving = false;
+    float t[ENGINE_MAX_OUT];
+    for (int i = 0; i < count; i++)
+    {
+        t[i] = e->pushed == 2 && e->cfg.interpolate ? times[i] : 1.f;
+        moving |= t[i] < 1.f;
+    }
+    if (moving && !e->searched)
+    {
+        record_search(e);
+        e->searched = true;
+    }
+    for (int i = 0; i < count && !direct; i++)
+        record_output(e, i, t[i]);
+    barrier(e, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+
+    if (e->EndCommandBuffer(e->cmd) != VK_SUCCESS)
+        return false;
+    const VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1, .pCommandBuffers = &e->cmd,
+    };
+    if (e->QueueSubmit(e->queue, 1, &si, e->fence) != VK_SUCCESS)
+        return false;
+    e->pending = true;
+    if (e->WaitForFences(e->dev, 1, &e->fence, VK_TRUE, TIMEOUT_NS) != VK_SUCCESS)
+        return false;
+    e->pending = false;
+    e->ResetFences(e->dev, 1, &e->fence);
+    e->fresh = false;
+#ifdef ENGINE_PROFILE
+    profile_end(e);
+#endif
+
+    if (!e->out.coherent)
+    {
+        const VkMappedMemoryRange r = {
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+            .memory = e->out.mem, .size = VK_WHOLE_SIZE,
+        };
+        e->InvalidateMappedMemoryRanges(e->dev, 1, &r);
+    }
+    for (int n = 0; n < count; n++)
+        for (int i = 0; i < e->planes; i++)
+            copy_rows(out[n].plane[i], out[n].pitch[i],
+                      e->out.map + e->frame_size * n + e->offset[i],
+                      e->stride[i], e->row[i], e->lines[i]);
+
+    e->last_ms = now_ms() - start;
+    return true;
+}
+
+void engine_set_fast(engine_t *e, bool fast) { e->fast = fast; }
+double engine_last_ms(const engine_t *e) { return e->last_ms; }
+const char *engine_device(const engine_t *e) { return e->name; }

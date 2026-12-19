@@ -1,0 +1,178 @@
+#version 450
+// Renders one output picture into a buffer, four pixels per invocation.
+// SPDX-License-Identifier: LGPL-2.1-or-later
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(binding = 1, std430) writeonly buffer Out { uint data[]; };
+layout(binding = 2) uniform sampler2D prevY;
+layout(binding = 3) uniform sampler2D curY;
+layout(binding = 4) uniform sampler2D prevUV;
+layout(binding = 5) uniform sampler2D curUV;
+layout(binding = 6) uniform sampler2D field;
+
+layout(push_constant) uniform PC {
+    ivec2 size;       // of this plane, in pixels
+    ivec2 offset;     // of the output plane(s), in 32-bit words
+    int pitch;        // in 32-bit words
+    int chroma;
+    int semiplanar;
+    int wide;
+    int shift;
+    float maxcode;
+    float t;
+    int copy;         // output the current picture as it is
+    int fast;         // skip the sharper filter
+    int drawn;        // animation: never mix two different drawings
+} pc;
+
+vec2 px, cpx;         // size of a luma and chroma pixel
+// Motion of the four nearest blocks. Pixels are rendered in runs that never
+// cross into another block, so this is loaded once per run.
+vec4 m[4];
+bool agree, still;
+float worst;
+
+vec2 position(ivec2 at)
+{
+    return pc.chroma != 0 ? vec2(at) * 2.0 + 1.0 : vec2(at) + 0.5;
+}
+
+void loadMotion(ivec2 at)
+{
+    ivec2 base = ivec2(floor((position(at) - 4.0) / 8.0));
+    ivec2 top = textureSize(field, 0) - 1;
+    for (int i = 0; i < 4; i++)
+        m[i] = texelFetch(field, clamp(base + ivec2(i & 1, i >> 1), ivec2(0), top), 0);
+    vec4 lo = min(min(m[0], m[1]), min(m[2], m[3]));
+    vec4 hi = max(max(m[0], m[1]), max(m[2], m[3]));
+    worst = hi.z;
+    agree = all(lessThan(hi.xy - lo.xy, vec2(1.0))) && worst < 0.03;
+    still = lo.xy == vec2(0.0) && hi.xy == vec2(0.0);
+}
+
+// Catmull-Rom filter in 5 bilinear taps: keeps detail that a plain bilinear
+// lookup between pixels would soften
+vec4 sharp(sampler2D tex, vec2 p, vec2 px)
+{
+    vec2 c = floor(p - 0.5) + 0.5, f = p - c;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    vec2 w3 = f * f * (-0.5 + 0.5 * f);
+    vec2 w12 = w1 + w2, mid = c + w2 / w12;
+    vec4 s = textureLod(tex, mid * px, 0.0) * (w12.x * w12.y)
+           + textureLod(tex, vec2(mid.x, c.y - 1.0) * px, 0.0) * (w12.x * w0.y)
+           + textureLod(tex, vec2(mid.x, c.y + 2.0) * px, 0.0) * (w12.x * w3.y)
+           + textureLod(tex, vec2(c.x - 1.0, mid.y) * px, 0.0) * (w0.x * w12.y)
+           + textureLod(tex, vec2(c.x + 2.0, mid.y) * px, 0.0) * (w3.x * w12.y);
+    return s / (w12.x * w12.y + w12.x * (w0.y + w3.y) + w12.y * (w0.x + w3.x));
+}
+
+vec4 render(ivec2 at)
+{
+    at = min(at, pc.size - 1);
+    if (pc.copy != 0)
+        return pc.chroma != 0 ? texelFetch(curUV, at, 0) : texelFetch(curY, at, 0);
+
+    vec2 p = position(at);
+    vec2 fr = fract((p - 4.0) / 8.0);
+    vec4 warped;
+    float error;
+    if (agree && still) {
+        return pc.chroma != 0 ? mix(texelFetch(prevUV, at, 0), texelFetch(curUV, at, 0), pc.t)
+                              : mix(texelFetch(prevY, at, 0), texelFetch(curY, at, 0), pc.t);
+    } else if (agree) {
+        // Most of the picture: neighbours agree, so one smooth vector will do
+        vec2 v = mix(mix(m[0].xy, m[1].xy, fr.x), mix(m[2].xy, m[3].xy, fr.x), fr.y);
+        vec2 a = p - pc.t * v, b = p + (1.0 - pc.t) * v;
+        error = worst;
+        if (pc.chroma != 0)
+            warped = mix(textureLod(prevUV, a * cpx, 0.0), textureLod(curUV, b * cpx, 0.0), pc.t);
+        else if (pc.fast != 0)
+            warped = mix(textureLod(prevY, a * px, 0.0), textureLod(curY, b * px, 0.0), pc.t);
+        else
+            warped = mix(sharp(prevY, a, px), sharp(curY, b, px), pc.t);
+    } else {
+        // Motion edge: blend the predictions of the four nearest blocks,
+        // favouring those for which both pictures agree on this pixel
+        vec4 sum = vec4(0.0);
+        float total = 0.0;
+        error = 0.0;
+        for (int i = 0; i < 4; i++) {
+            vec2 w2 = mix(1.0 - fr, fr, vec2(i & 1, i >> 1));
+            vec2 a = p - pc.t * m[i].xy, b = p + (1.0 - pc.t) * m[i].xy;
+            float ya = textureLod(prevY, a * px, 0.0).r;
+            float yb = textureLod(curY, b * px, 0.0).r;
+            float d = abs(ya - yb);
+            // Where they disagree, trust the one that shows this area
+            float side = clamp(pc.t + m[i].w * 0.5, 0.0, 1.0);
+            float s = mix(pc.t, side, smoothstep(0.02, 0.10, d));
+            vec4 c = pc.chroma != 0
+                   ? mix(textureLod(prevUV, a * cpx, 0.0), textureLod(curUV, b * cpx, 0.0), s)
+                   : vec4(mix(ya, yb, s));
+            float w = w2.x * w2.y * (exp(-24.0 * d) + 1e-3) + 1e-6;
+            sum += c * w;
+            error += m[i].z * w;
+            total += w;
+        }
+        warped = sum / total;
+        error /= total;
+    }
+
+    // Unreliable motion: a plain blend looks better than a wrong warp
+    float bad = pc.drawn != 0 ? smoothstep(0.07, 0.10, error)
+                              : smoothstep(0.06, 0.14, error);
+    if (bad > 0.0) {
+        // In a drawing, two overlaid outlines look worse than a step
+        float s = pc.drawn != 0 ? step(0.5, pc.t) : pc.t;
+        vec4 plain = pc.chroma != 0
+                   ? mix(textureLod(prevUV, p * cpx, 0.0), textureLod(curUV, p * cpx, 0.0), s)
+                   : mix(textureLod(prevY, p * px, 0.0), textureLod(curY, p * px, 0.0), s);
+        warped = mix(warped, plain, bad);
+    }
+    return warped;
+}
+
+uvec4 quantise(vec4 v) { return uvec4(clamp(v, 0.0, 1.0) * pc.maxcode + 0.5) << pc.shift; }
+
+void store(int word, uvec4 v)
+{
+    if (pc.wide != 0) {
+        data[word * 2] = v.x | v.y << 16;
+        data[word * 2 + 1] = v.z | v.w << 16;
+    } else {
+        data[word] = v.x | v.y << 8 | v.z << 16 | v.w << 24;
+    }
+}
+
+void main()
+{
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 at = ivec2(id.x * 4, id.y);
+    if (at.x >= pc.size.x || at.y >= pc.size.y)
+        return;
+
+    px = 1.0 / vec2(textureSize(curY, 0));
+    cpx = 0.5 / vec2(textureSize(curUV, 0));
+    vec2 v[4];
+    for (int i = 0; i < 4; i++) {
+        // Luma runs are 4 pixels long, chroma runs 2
+        if (pc.copy == 0 && (i == 0 || (i == 2 && pc.chroma != 0)))
+            loadMotion(at + ivec2(i, 0));
+        v[i] = render(at + ivec2(i, 0)).rg;
+    }
+
+    // store() doubles the word index for 16-bit samples
+    int unit = pc.wide != 0 ? 2 : 1;
+    int row = id.y * pc.pitch;
+    int first = (pc.offset.x + row) / unit;
+    if (pc.chroma == 0) {
+        store(first + id.x, quantise(vec4(v[0].r, v[1].r, v[2].r, v[3].r)));
+    } else if (pc.semiplanar != 0) {
+        store(first + id.x * 2, quantise(vec4(v[0], v[1])));
+        store(first + id.x * 2 + 1, quantise(vec4(v[2], v[3])));
+    } else {
+        store(first + id.x, quantise(vec4(v[0].r, v[1].r, v[2].r, v[3].r)));
+        store((pc.offset.y + row) / unit + id.x,
+              quantise(vec4(v[0].g, v[1].g, v[2].g, v[3].g)));
+    }
+}
