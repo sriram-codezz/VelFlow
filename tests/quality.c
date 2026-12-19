@@ -13,7 +13,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
+#ifdef _WIN32
+# ifndef WIN32_LEAN_AND_MEAN
+#  define WIN32_LEAN_AND_MEAN
+# endif
+# include <fcntl.h>
+# include <io.h>
+# include <windows.h>
+static void sleep_ms(double ms) { if (ms > 0) Sleep((DWORD)ms); }
+#else
+# include <unistd.h>
+static void sleep_ms(double ms) { if (ms > 0) usleep((useconds_t)(ms * 1000.0)); }
+#endif
 
 #include "../src/core/engine.h"
 
@@ -37,6 +48,9 @@ static int cmp(const void *a, const void *b)
 
 int main(int argc, char **argv)
 {
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);
+#endif
     if (argc < 3)
         return 2;
     const int w = atoi(argv[1]), h = atoi(argv[2]);
@@ -82,7 +96,7 @@ int main(int argc, char **argv)
                 return 1;
             ms[n++] = engine_last_ms(e);
             if (ms[n - 1] < 40)
-                usleep((40 - ms[n - 1]) * 1000);
+                sleep_ms(40 - ms[n - 1]);
         }
         qsort(ms, n, sizeof(ms[0]), cmp);
         printf("%dx%d +%d: median %.1f ms, 95%% %.1f ms\n", w, h, added,

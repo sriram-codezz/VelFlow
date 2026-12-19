@@ -1,0 +1,107 @@
+name: Cross-Platform Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    name: Linux (x64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config \
+            libvlccore-dev libvulkan-dev glslang-tools
+
+      - name: Configure & Build
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+
+      - name: Upload Linux plugin
+        uses: actions/upload-artifact@v4
+        with:
+          name: smooth-plugin-linux-x64
+          path: |
+            build/plugins/libsmooth_plugin.so
+            build/color
+            build/quality
+
+  windows:
+    name: Windows (x64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-glslang
+            mingw-w64-x86_64-vulkan-headers
+            p7zip
+
+      - name: Download VLC 3.0.21 Windows SDK
+        run: |
+          curl -fSL -o vlc-win64.7z https://get.videolan.org/vlc/3.0.21/win64/vlc-3.0.21-win64.7z
+          7z x -y vlc-win64.7z "vlc-3.0.21/sdk/*" -o/tmp/vlc
+
+      - name: Configure & Build
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DVLC_SDK_DIR=/tmp/vlc/vlc-3.0.21/sdk
+          cmake --build build
+
+      - name: Upload Windows plugin
+        uses: actions/upload-artifact@v4
+        with:
+          name: smooth-plugin-windows-x64
+          path: |
+            build/plugins/libsmooth_plugin.dll
+            build/color.exe
+            build/quality.exe
+
+  macos:
+    name: macOS (arm64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          brew install cmake ninja glslang vulkan-headers
+          brew install --cask vlc
+
+      - name: Download VLC 3.0.21 headers
+        run: |
+          curl -fSL -o vlc-src.tar.xz https://get.videolan.org/vlc/3.0.21/vlc-3.0.21.tar.xz
+          mkdir -p /tmp/vlc-src
+          tar -xf vlc-src.tar.xz -C /tmp/vlc-src --strip-components=1 vlc-3.0.21/include
+
+      - name: Configure & Build
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DVLC_INCLUDE_DIR=/tmp/vlc-src/include \
+            -DVLC_CORE_LIB=/Applications/VLC.app/Contents/MacOS/lib/libvlccore.dylib
+          cmake --build build
+
+      - name: Upload macOS plugin
+        uses: actions/upload-artifact@v4
+        with:
+          name: smooth-plugin-macos-arm64
+          path: |
+            build/plugins/libsmooth_plugin.dylib
+            build/color
+            build/quality

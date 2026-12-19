@@ -21,6 +21,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+/* VLC 3.0's Windows vlc_threads.h defines static inline vlc_poll() calling
+ * poll() without a prototype, which GCC 14+ rejects by default. */
+struct pollfd;
+int poll(struct pollfd *, unsigned, int);
+#endif
 #include <vlc_common.h>
 #include <vlc_plugin.h>
 #include <vlc_filter.h>

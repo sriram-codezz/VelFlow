@@ -8,6 +8,7 @@ Set VLC_PLUGIN_PATH to the folder holding the plugins under test.
 """
 import argparse
 import ctypes as C
+import os
 import sys
 import time
 
@@ -25,8 +26,38 @@ class Stats(C.Structure):
     ]
 
 
+def _load_libvlc():
+    if sys.platform == "win32":
+        candidates = []
+        vlc_dir = os.environ.get("VLC_DIR")
+        if vlc_dir:
+            candidates.append(vlc_dir)
+        for env in ("ProgramFiles", "ProgramFiles(x86)"):
+            base = os.environ.get(env)
+            if base:
+                candidates.append(os.path.join(base, "VideoLAN", "VLC"))
+        for d in candidates:
+            dll = os.path.join(d, "libvlc.dll")
+            if os.path.isfile(dll):
+                if hasattr(os, "add_dll_directory"):
+                    os.add_dll_directory(d)
+                return C.CDLL(dll)
+        return C.CDLL("libvlc.dll")
+    if sys.platform == "darwin":
+        for path in (
+            "libvlc.5.dylib",
+            "/Applications/VLC.app/Contents/MacOS/lib/libvlc.5.dylib",
+        ):
+            try:
+                return C.CDLL(path)
+            except OSError:
+                pass
+        return C.CDLL("libvlc.dylib")
+    return C.CDLL("libvlc.so.5")
+
+
 def load():
-    v = C.CDLL("libvlc.so.5")
+    v = _load_libvlc()
     p = C.c_void_p
     for name, res, args in [
         ("libvlc_new", p, [C.c_int, C.POINTER(C.c_char_p)]),

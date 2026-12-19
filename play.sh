@@ -7,11 +7,29 @@
 #   --anime   for anime and cartoons: skips repeated drawings
 #   --look    adds contrast and colour to normal (non-HDR) videos
 #   --debug   shows what the plugin is doing
-here=$(dirname "$(readlink -f "$0")")
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 log=--quiet
 
-if [ ! -f "$here/build/plugins/libsmooth_plugin.so" ]; then
-    echo "Plugin not built. Run 'make' in $here first." >&2
+case "$(uname -s)" in
+    Darwin)
+        plugin_file="$here/build/plugins/libsmooth_plugin.dylib"
+        if command -v vlc >/dev/null 2>&1; then
+            vlc_bin=vlc
+        elif [ -x /Applications/VLC.app/Contents/MacOS/VLC ]; then
+            vlc_bin=/Applications/VLC.app/Contents/MacOS/VLC
+        else
+            echo "VLC not found. Install VLC 3.0.x or add vlc to PATH." >&2
+            exit 1
+        fi
+        ;;
+    *)
+        plugin_file="$here/build/plugins/libsmooth_plugin.so"
+        vlc_bin=vlc
+        ;;
+esac
+
+if [ ! -f "$plugin_file" ]; then
+    echo "Plugin not built ($plugin_file missing). Build in $here first." >&2
     exit 1
 fi
 
@@ -34,4 +52,4 @@ fi
 
 # $anime and $look are meant to split into separate options
 VLC_PLUGIN_PATH="$here/build/plugins${VLC_PLUGIN_PATH:+:$VLC_PLUGIN_PATH}" \
-    exec vlc "$log" --video-filter=postproc $anime $look "$@"
+    exec "$vlc_bin" "$log" --video-filter=postproc $anime $look "$@"

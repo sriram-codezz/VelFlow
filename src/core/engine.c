@@ -10,6 +10,9 @@
 #include <time.h>
 
 #ifdef _WIN32
+# ifndef WIN32_LEAN_AND_MEAN
+#  define WIN32_LEAN_AND_MEAN
+# endif
 # include <windows.h>
 #else
 # include <dlfcn.h>
@@ -153,9 +156,18 @@ static void say(engine_t *e, const char *msg)
 
 static double now_ms(void)
 {
+#ifdef _WIN32
+    static LARGE_INTEGER freq;
+    LARGE_INTEGER counter;
+    if (freq.QuadPart == 0)
+        QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&counter);
+    return (double)counter.QuadPart * 1e3 / (double)freq.QuadPart;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+#endif
 }
 
 static PFN_vkGetInstanceProcAddr load_vulkan(engine_t *e)
@@ -627,6 +639,7 @@ static bool make_resources(engine_t *e)
      || !make_image(e, &e->field, half(w, 3), half(h, 3), field_format))
         return false;
 
+#undef IN
 #define IN(...) (const struct image *const [5]){ __VA_ARGS__ }
     for (int s = 0; s < 2; s++)
     {
