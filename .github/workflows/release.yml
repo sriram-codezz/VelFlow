@@ -54,13 +54,14 @@ jobs:
             dist/vlc-smooth-hdr-windows-x64/
           for f in dist/vlc-smooth-hdr-windows-x64/*.bat; do
             sed -i 's/\r$//; s/$/\r/' "$f"
-            grep -q "$(printf '\r')" "$f" || { echo "Missing CRLF in $f"; exit 1; }
+            grep -Uq $'\r' "$f" || { echo "Missing CRLF in $f"; exit 1; }
           done
           (cd dist && 7z a -tzip vlc-smooth-hdr-windows-x64.zip vlc-smooth-hdr-windows-x64)
 
       - name: Validate Windows archive
         run: |
           actual="$(7z l -slt dist/vlc-smooth-hdr-windows-x64.zip | awk '
+            { sub(/\r$/, "") }
             /^Path = / { p = substr($0, 8); gsub(/\\/, "/", p) }
             /^Folder = -/ { print p }
           ' | sort)"
