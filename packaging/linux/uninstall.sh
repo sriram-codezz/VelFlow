@@ -2,6 +2,27 @@
 # Uninstalls Smooth Motion & HDR plugin for VLC 3.0.x on Linux.
 set -eu
 
+# Resolve invoking user's home directory (handle sudo cleanly)
+TARGET_USER=""
+TARGET_GROUP=""
+TARGET_HOME="${HOME:-}"
+if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+    TARGET_USER="$SUDO_USER"
+    TARGET_GROUP=$(id -gn "$TARGET_USER" 2>/dev/null || true)
+    if command -v getent >/dev/null 2>&1; then
+        passwd_home=$(getent passwd "$TARGET_USER" 2>/dev/null | cut -d: -f6 || true)
+        if [ -n "$passwd_home" ]; then
+            TARGET_HOME="$passwd_home"
+        fi
+    fi
+    if [ -z "$TARGET_HOME" ] || [ "$TARGET_HOME" = "${HOME:-}" ]; then
+        eval_home=$(eval "printf '%s' ~$TARGET_USER" 2>/dev/null || true)
+        if [ -n "$eval_home" ] && [ "$eval_home" != "~$TARGET_USER" ]; then
+            TARGET_HOME="$eval_home"
+        fi
+    fi
+fi
+
 # Detect VLC 3.0.x system plugins directory
 PLUGINS_DIR=""
 if command -v pkg-config >/dev/null 2>&1; then
@@ -44,6 +65,10 @@ if [ -n "$PLUGINS_DIR" ]; then
 
     if [ -f "$TARGET_FILE" ]; then
         $SUDO rm -f "$TARGET_FILE"
+        if [ -f "$TARGET_FILE" ]; then
+            echo "[ERROR] Failed to remove $TARGET_FILE. Close VLC first and try again." >&2
+            exit 1
+        fi
         echo "Removed $TARGET_FILE"
     else
         echo "Plugin was not installed in $TARGET_DIR."
@@ -73,12 +98,23 @@ if [ -n "$PLUGINS_DIR" ]; then
         $SUDO "$CACHE_GEN" "$PLUGINS_DIR" >/dev/null 2>&1 || true
     fi
 else
-    echo "VLC plugins directory not found; skipping plugin removal."
+    if [ -d /snap/vlc ] || (command -v snap >/dev/null 2>&1 && snap list vlc >/dev/null 2>&1) \
+       || [ -d /var/lib/flatpak/app/org.videolan.VLC ] \
+       || [ -d "$TARGET_HOME/.local/share/flatpak/app/org.videolan.VLC" ] \
+       || (command -v flatpak >/dev/null 2>&1 && flatpak list --app 2>/dev/null | grep -q 'org\.videolan\.VLC'); then
+        echo "Detected Snap/Flatpak VLC (read-only sandbox); skipping system plugin removal."
+    else
+        echo "Native VLC plugins directory not found; skipping plugin removal."
+    fi
 fi
 
-# Remove postproc from user's vlcrc
-VLC_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/vlc"
-VLCRC="$VLC_CONFIG_DIR/vlcrc"
+# Remove postproc and smooth from the invoking user's vlcrc
+if [ -n "$TARGET_USER" ]; then
+    CONFIG_BASE="$TARGET_HOME/.config"
+else
+    CONFIG_BASE="${XDG_CONFIG_HOME:-$TARGET_HOME/.config}"
+fi
+VLCRC="$CONFIG_BASE/vlc/vlcrc"
 if [ -f "$VLCRC" ]; then
     TMP_RC="$VLCRC.tmp.$$"
     awk '
@@ -86,11 +122,11 @@ if [ -f "$VLCRC" ]; then
         line = $0
         sub(/\r$/, "", line)
         sub(/^[^=]*=/, "", line)
-        gsub(/^[ \t]+|[ \t]+$/, "", line)
         n = split(line, parts, ":")
         out = ""
         for (i = 1; i <= n; i++) {
-            if (parts[i] != "" && parts[i] != "postproc") {
+            gsub(/^[ \t]+|[ \t]+$/, "", parts[i])
+            if (parts[i] != "" && parts[i] != "postproc" && parts[i] != "smooth") {
                 out = (out == "" ? parts[i] : out ":" parts[i])
             }
         }
@@ -104,6 +140,9 @@ if [ -f "$VLCRC" ]; then
     { print }
     ' "$VLCRC" > "$TMP_RC"
     mv "$TMP_RC" "$VLCRC"
+    if [ -n "$TARGET_USER" ]; then
+        chown "${TARGET_USER}${TARGET_GROUP:+:$TARGET_GROUP}" "$VLCRC" 2>/dev/null || true
+    fi
     echo "Updated $VLCRC."
 fi
 

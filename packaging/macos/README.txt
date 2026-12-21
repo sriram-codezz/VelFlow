@@ -9,13 +9,18 @@ Requirements:
   (or install the LunarG Vulkan SDK from https://vulkan.lunarg.com/)
 
 Option 1 — One-Click Install (Recommended):
-  Double-click install.command.
-  (If macOS Gatekeeper blocks it, right-click -> Open, or run
-   "sh install.command" in Terminal.)
-  After installation, just open any video in VLC normally!
-  To remove later, double-click uninstall.command.
+  1. Close VLC if it is open.
+  2. Double-click install.command.
+     - First-run Gatekeeper note: macOS may warn about downloaded scripts.
+       Right-click install.command -> Open -> Open (or run "sh install.command"
+       in Terminal).
+     - Bundle signature note: installing into /Applications/VLC.app modifies
+       the signed VLC.app bundle. If your Mac's security policy blocks modified
+       apps, use Option 2 (./play.sh) instead, which leaves VLC.app untouched.
+  3. Open any video in VLC normally!
+  To remove later, close VLC and double-click uninstall.command.
 
-Option 2 — Portable (No Install):
+Option 2 — Portable (No Install, Leaves VLC.app Untouched):
   ./play.sh /path/to/video.mkv
   ./play.sh --anime cartoon.mp4    # skips repeated drawings
   ./play.sh --look video.mkv       # more contrast and colour for non-HDR videos

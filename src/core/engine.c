@@ -170,23 +170,69 @@ static double now_ms(void)
 #endif
 }
 
-static PFN_vkGetInstanceProcAddr load_vulkan(engine_t *e)
+static PFN_vkGetInstanceProcAddr load_vulkan(engine_t *e, int *index)
 {
 #ifdef _WIN32
+    if (*index != 0)
+        return NULL;
+    *index = 1;
     e->lib = (void *)LoadLibraryA("vulkan-1.dll");
     return e->lib == NULL ? NULL : (PFN_vkGetInstanceProcAddr)(void *)
            GetProcAddress((HMODULE)e->lib, "vkGetInstanceProcAddr");
 #else
 # ifdef __APPLE__
-    static const char *const names[] = { "libvulkan.1.dylib", "libMoltenVK.dylib" };
+    static const char *const names[] = {
+        "libvulkan.1.dylib",
+        "/opt/homebrew/lib/libvulkan.1.dylib",
+        "/usr/local/lib/libvulkan.1.dylib",
+        "libMoltenVK.dylib",
+        "/opt/homebrew/lib/libMoltenVK.dylib",
+        "/usr/local/lib/libMoltenVK.dylib",
+        "/usr/local/lib/libvulkan.dylib",
+    };
 # else
     static const char *const names[] = { "libvulkan.so.1", "libvulkan.so" };
 # endif
-    for (int i = 0; i < 2 && e->lib == NULL; i++)
-        e->lib = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
-    return e->lib == NULL ? NULL : (PFN_vkGetInstanceProcAddr)
-           dlsym(e->lib, "vkGetInstanceProcAddr");
+    const int count = (int)(sizeof(names) / sizeof(names[0]));
+    while (*index < count)
+    {
+        e->lib = dlopen(names[(*index)++], RTLD_NOW | RTLD_LOCAL);
+        if (e->lib != NULL)
+        {
+            PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)
+                dlsym(e->lib, "vkGetInstanceProcAddr");
+            if (gipa != NULL)
+                return gipa;
+            dlclose(e->lib);
+            e->lib = NULL;
+        }
+    }
+    return NULL;
 #endif
+}
+
+static void reset_vulkan(engine_t *e)
+{
+    if (e->instance != VK_NULL_HANDLE && e->DestroyInstance != NULL)
+        e->DestroyInstance(e->instance, NULL);
+    e->instance = VK_NULL_HANDLE;
+    e->gpu = VK_NULL_HANDLE;
+    e->family = 0;
+    memset(e->name, 0, sizeof(e->name));
+    memset(&e->memory, 0, sizeof(e->memory));
+#define CLEAR(name) e->name = NULL;
+    INSTANCE_FUNCS(CLEAR)
+    DEVICE_FUNCS(CLEAR)
+#undef CLEAR
+    if (e->lib != NULL)
+    {
+#ifdef _WIN32
+        FreeLibrary((HMODULE)e->lib);
+#else
+        dlclose(e->lib);
+#endif
+        e->lib = NULL;
+    }
 }
 
 static bool format_ok(engine_t *e, VkPhysicalDevice gpu, VkFormat format)
@@ -211,101 +257,140 @@ static VkFormat chroma_format(const engine_t *e)
 
 static bool open_device(engine_t *e)
 {
-    PFN_vkGetInstanceProcAddr gipa = load_vulkan(e);
-    if (gipa == NULL)
+    const char *err = "Vulkan is not installed";
+    int candidate = 0;
+    for (;;)
     {
-        say(e, "Vulkan is not installed");
-        return false;
-    }
-    PFN_vkCreateInstance create =
-        (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
-    if (create == NULL)
-        return false;
-
-    const VkApplicationInfo app = {
-        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
-        .pApplicationName = "smooth", .apiVersion = VK_API_VERSION_1_0,
-    };
-    VkInstanceCreateInfo ici = {
-        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-        .pApplicationInfo = &app,
-    };
-#ifdef __APPLE__
-    static const char *const portability[] = { "VK_KHR_portability_enumeration" };
-    ici.flags = 0x1; /* VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR */
-    ici.enabledExtensionCount = 1;
-    ici.ppEnabledExtensionNames = portability;
-    if (create(&ici, NULL, &e->instance) != VK_SUCCESS)
-    {   /* MoltenVK without the loader does not need the extension */
-        ici.flags = 0;
-        ici.enabledExtensionCount = 0;
-        e->instance = VK_NULL_HANDLE;
-    }
-#endif
-    if (e->instance == VK_NULL_HANDLE
-     && create(&ici, NULL, &e->instance) != VK_SUCCESS)
-    {
-        e->instance = VK_NULL_HANDLE;
-        say(e, "cannot start Vulkan");
-        return false;
-    }
-
-#define LOAD(name) \
-    if ((e->name = (PFN_vk##name)gipa(e->instance, "vk" #name)) == NULL) \
-        return false;
-    INSTANCE_FUNCS(LOAD)
-#undef LOAD
-
-    VkPhysicalDevice gpus[16];
-    uint32_t n = 16;
-    VkResult res = e->EnumeratePhysicalDevices(e->instance, &n, gpus);
-    if (res != VK_SUCCESS && res != VK_INCOMPLETE)
-        return false;
-
-    int best = 0;
-    for (uint32_t i = 0; i < n; i++)
-    {
-        VkPhysicalDeviceProperties p;
-        VkPhysicalDeviceFeatures f;
-        e->GetPhysicalDeviceProperties(gpus[i], &p);
-        e->GetPhysicalDeviceFeatures(gpus[i], &f);
-
-        /* Software renderers are far too slow */
-        int score = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3
-                  : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2
-                  : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU ? 1 : 0;
-        if (score <= best || !f.shaderStorageImageWriteWithoutFormat
-         || !format_ok(e, gpus[i], luma_format(e))
-         || !format_ok(e, gpus[i], chroma_format(e))
-         || !format_ok(e, gpus[i], VK_FORMAT_R8_UNORM)
-         || !format_ok(e, gpus[i], VK_FORMAT_R16G16B16A16_SFLOAT)
-         || p.limits.maxImageDimension2D < (uint32_t)e->cfg.width
-         || p.limits.maxImageDimension2D < (uint32_t)e->cfg.height)
-            continue;
-
-        VkQueueFamilyProperties q[16];
-        uint32_t qn = 16;
-        e->GetPhysicalDeviceQueueFamilyProperties(gpus[i], &qn, q);
-        int family = -1;
-        for (uint32_t j = 0; j < qn; j++)
+        PFN_vkGetInstanceProcAddr gipa = load_vulkan(e, &candidate);
+        if (gipa == NULL)
         {
-            if (!(q[j].queueFlags & VK_QUEUE_COMPUTE_BIT))
-                continue;
-            /* A compute-only queue does not wait behind the display */
-            if (family < 0 || !(q[j].queueFlags & VK_QUEUE_GRAPHICS_BIT))
-                family = j;
+            say(e, err);
+            return false;
         }
-        if (family < 0)
+        PFN_vkCreateInstance create =
+            (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
+        if (create == NULL)
+        {
+            err = "cannot start Vulkan";
+            reset_vulkan(e);
+#ifdef __APPLE__
             continue;
-        best = score;
-        e->gpu = gpus[i];
-        e->family = family;
-        memcpy(e->name, p.deviceName, sizeof(e->name));
-    }
-    if (best == 0)
-    {
-        say(e, "no suitable GPU found");
-        return false;
+#else
+            say(e, err);
+            return false;
+#endif
+        }
+
+        const VkApplicationInfo app = {
+            .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            .pApplicationName = "smooth", .apiVersion = VK_API_VERSION_1_0,
+        };
+        VkInstanceCreateInfo ici = {
+            .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            .pApplicationInfo = &app,
+        };
+#ifdef __APPLE__
+        static const char *const portability[] = { "VK_KHR_portability_enumeration" };
+        ici.flags = 0x1; /* VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR */
+        ici.enabledExtensionCount = 1;
+        ici.ppEnabledExtensionNames = portability;
+        if (create(&ici, NULL, &e->instance) != VK_SUCCESS)
+        {   /* MoltenVK without the loader does not need the extension */
+            ici.flags = 0;
+            ici.enabledExtensionCount = 0;
+            e->instance = VK_NULL_HANDLE;
+        }
+#endif
+        if (e->instance == VK_NULL_HANDLE
+         && create(&ici, NULL, &e->instance) != VK_SUCCESS)
+        {
+            e->instance = VK_NULL_HANDLE;
+            err = "cannot start Vulkan";
+            reset_vulkan(e);
+#ifdef __APPLE__
+            continue;
+#else
+            say(e, err);
+            return false;
+#endif
+        }
+
+        bool ok = true;
+#define LOAD(name) \
+        if ((e->name = (PFN_vk##name)gipa(e->instance, "vk" #name)) == NULL) \
+            ok = false;
+        INSTANCE_FUNCS(LOAD)
+#undef LOAD
+        if (!ok)
+        {
+            err = "cannot start Vulkan";
+            reset_vulkan(e);
+#ifdef __APPLE__
+            continue;
+#else
+            say(e, err);
+            return false;
+#endif
+        }
+
+        VkPhysicalDevice gpus[16];
+        uint32_t n = 16;
+        VkResult res = e->EnumeratePhysicalDevices(e->instance, &n, gpus);
+        if (res != VK_SUCCESS && res != VK_INCOMPLETE)
+            n = 0;
+
+        int best = 0;
+        for (uint32_t i = 0; i < n; i++)
+        {
+            VkPhysicalDeviceProperties p;
+            VkPhysicalDeviceFeatures f;
+            e->GetPhysicalDeviceProperties(gpus[i], &p);
+            e->GetPhysicalDeviceFeatures(gpus[i], &f);
+
+            /* Software renderers are far too slow */
+            int score = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3
+                      : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2
+                      : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU ? 1 : 0;
+            if (score <= best || !f.shaderStorageImageWriteWithoutFormat
+             || !format_ok(e, gpus[i], luma_format(e))
+             || !format_ok(e, gpus[i], chroma_format(e))
+             || !format_ok(e, gpus[i], VK_FORMAT_R8_UNORM)
+             || !format_ok(e, gpus[i], VK_FORMAT_R16G16B16A16_SFLOAT)
+             || p.limits.maxImageDimension2D < (uint32_t)e->cfg.width
+             || p.limits.maxImageDimension2D < (uint32_t)e->cfg.height)
+                continue;
+
+            VkQueueFamilyProperties q[16];
+            uint32_t qn = 16;
+            e->GetPhysicalDeviceQueueFamilyProperties(gpus[i], &qn, q);
+            int family = -1;
+            for (uint32_t j = 0; j < qn; j++)
+            {
+                if (!(q[j].queueFlags & VK_QUEUE_COMPUTE_BIT))
+                    continue;
+                /* A compute-only queue does not wait behind the display */
+                if (family < 0 || !(q[j].queueFlags & VK_QUEUE_GRAPHICS_BIT))
+                    family = j;
+            }
+            if (family < 0)
+                continue;
+            best = score;
+            e->gpu = gpus[i];
+            e->family = family;
+            memcpy(e->name, p.deviceName, sizeof(e->name));
+        }
+        if (best == 0)
+        {
+            err = "no suitable GPU found";
+            reset_vulkan(e);
+#ifdef __APPLE__
+            continue;
+#else
+            say(e, err);
+            return false;
+#endif
+        }
+        break;
     }
     e->GetPhysicalDeviceMemoryProperties(e->gpu, &e->memory);
 

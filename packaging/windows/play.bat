@@ -13,36 +13,62 @@ if not exist "%HERE%\libsmooth_plugin.dll" (
     exit /b 1
 )
 
+:: Locate 64-bit VLC 3.0.x only
 set "VLC="
-if exist "%ProgramFiles%\VideoLAN\VLC\vlc.exe" set "VLC=%ProgramFiles%\VideoLAN\VLC\vlc.exe"
-if not defined VLC if exist "%ProgramFiles(x86)%\VideoLAN\VLC\vlc.exe" set "VLC=%ProgramFiles(x86)%\VideoLAN\VLC\vlc.exe"
+set "PF64=%ProgramFiles%"
+if defined ProgramW6432 set "PF64=%ProgramW6432%"
+if exist "%PF64%\VideoLAN\VLC\vlc.exe" set "VLC=%PF64%\VideoLAN\VLC\vlc.exe"
 if not defined VLC (
-    for /f "delims=" %%I in ('where vlc.exe 2^>nul') do if not defined VLC set "VLC=%%I"
+    for /f "tokens=2,*" %%A in ('reg query "HKLM\SOFTWARE\VideoLAN\VLC" /v InstallDir /reg:64 2^>nul ^| find /I "InstallDir"') do (
+        if not defined VLC if exist "%%~B\vlc.exe" set "VLC=%%~B\vlc.exe"
+    )
+)
+if not defined VLC (
+    for /f "delims=" %%I in ('where vlc.exe 2^>nul') do (
+        if not defined VLC (
+            echo "%%I" | find /I "%ProgramFiles(x86)%" >nul
+            if errorlevel 1 set "VLC=%%I"
+        )
+    )
 )
 
-if not defined VLC (
-    echo [ERROR] VLC 3.0.x was not found. Install VLC from https://www.videolan.org/vlc/
+if defined VLC goto vlc_found
+
+set "HAS_32BIT=0"
+if exist "%ProgramFiles(x86)%\VideoLAN\VLC\vlc.exe" set "HAS_32BIT=1"
+if "%HAS_32BIT%"=="0" (
+    for /f "tokens=2,*" %%A in ('reg query "HKLM\SOFTWARE\VideoLAN\VLC" /v InstallDir /reg:32 2^>nul ^| find /I "InstallDir"') do (
+        if exist "%%~B\vlc.exe" set "HAS_32BIT=1"
+    )
+)
+if "%HAS_32BIT%"=="1" (
+    echo [ERROR] Only 32-bit VLC was found. This plugin requires 64-bit VLC 3.0.x.
+    echo Install 64-bit VLC 3.0.x from https://www.videolan.org/vlc/ first.
     pause
     exit /b 1
 )
+echo [ERROR] 64-bit VLC 3.0.x was not found. Install VLC from https://www.videolan.org/vlc/
+pause
+exit /b 1
 
+:vlc_found
 set "LOG=--quiet"
 set "EXTRA="
 
 :parse
 if "%~1"=="--anime" (
     set "EXTRA=%EXTRA% --smooth-motion=anime --audio-desync=50"
-    shift
+    shift /1
     goto parse
 )
 if "%~1"=="--look" (
     set "EXTRA=%EXTRA% --smooth-look=0.6"
-    shift
+    shift /1
     goto parse
 )
 if "%~1"=="--debug" (
     set "LOG=--verbose=1"
-    shift
+    shift /1
     goto parse
 )
 
@@ -56,8 +82,8 @@ if "%~1"=="" (
 set "ARGS="
 :collect
 if "%~1"=="" goto launch
-set ARGS=%ARGS% %1
-shift
+set ARGS=%ARGS% "%~1"
+shift /1
 goto collect
 
 :launch

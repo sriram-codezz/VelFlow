@@ -6,12 +6,14 @@ Requirements:
 - A GPU with Vulkan drivers (most NVIDIA, AMD, and Intel GPUs)
 
 Option 1 — One-Click Install (Recommended):
-  Double-click install.bat.
-  After installation, just open any video in VLC normally!
-  To remove later, double-click uninstall.bat.
+  1. Close VLC if it is open.
+  2. Double-click install.bat (accept the Administrator prompt).
+  3. Open any video in VLC normally!
+  To remove later, close VLC and double-click uninstall.bat.
 
 Option 2 — Portable (No Install):
-  Drag and drop any video file onto play.bat.
+  Drag and drop any video file onto play.bat, or run:
+    play.bat [--anime] [--look] [--debug] "path\to\video.mkv"
 
 Settings inside VLC:
   Tools -> Preferences -> Show settings: All -> Video -> Filters -> Smooth

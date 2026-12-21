@@ -3,8 +3,18 @@
 # Double-click this file in Finder or run it in Terminal.
 set -eu
 
+NO_PAUSE=0
+if [ "${SMOOTH_NO_PAUSE:-0}" = "1" ]; then
+    NO_PAUSE=1
+fi
+for arg in "$@"; do
+    case "$arg" in
+        --no-pause) NO_PAUSE=1 ;;
+    esac
+done
+
 pause_if_tty() {
-    if [ -t 0 ]; then
+    if [ "$NO_PAUSE" -eq 0 ] && [ -t 0 ]; then
         printf '\nPress Enter to close...'
         read -r _ || true
     fi
@@ -47,50 +57,96 @@ if command -v xattr >/dev/null 2>&1; then
 fi
 
 # Refresh VLC plugin cache if vlc-cache-gen is bundled
-CACHE_GEN="$VLC_APP/Contents/MacOS/vlc-cache-gen"
-if [ -x "$CACHE_GEN" ]; then
+CACHE_GEN=""
+for candidate in \
+    "$VLC_APP/Contents/MacOS/vlc-cache-gen" \
+    "$VLC_APP/Contents/MacOS/bin/vlc-cache-gen"
+do
+    if [ -x "$candidate" ]; then
+        CACHE_GEN="$candidate"
+        break
+    fi
+done
+
+if [ -n "$CACHE_GEN" ]; then
     echo "Updating VLC plugin cache..."
     $SUDO "$CACHE_GEN" "$PLUGINS_DIR" >/dev/null 2>&1 || true
 fi
 
-# Enable the filter automatically in the user's VLC config (vlcrc)
-VLC_PREFS_DIR="$HOME/Library/Preferences/org.videolan.vlc"
+# Resolve invoking user's home directory (handle sudo cleanly)
+TARGET_USER=""
+TARGET_GROUP=""
+TARGET_HOME="${HOME:-}"
+if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+    TARGET_USER="$SUDO_USER"
+    TARGET_GROUP=$(id -gn "$TARGET_USER" 2>/dev/null || true)
+    if command -v dscl >/dev/null 2>&1; then
+        dscl_home=$(dscl . -read "/Users/$TARGET_USER" NFSHomeDirectory 2>/dev/null | awk '/^NFSHomeDirectory:/ { sub(/^NFSHomeDirectory:[ \t]*/, ""); print; exit }' || true)
+        if [ -n "$dscl_home" ]; then
+            TARGET_HOME="$dscl_home"
+        fi
+    fi
+    if [ -z "$TARGET_HOME" ] || [ "$TARGET_HOME" = "${HOME:-}" ]; then
+        eval_home=$(eval "printf '%s' ~$TARGET_USER" 2>/dev/null || true)
+        if [ -n "$eval_home" ] && [ "$eval_home" != "~$TARGET_USER" ]; then
+            TARGET_HOME="$eval_home"
+        fi
+    fi
+fi
+
+ensure_dir() {
+    if [ ! -d "$1" ]; then
+        mkdir -p "$1"
+        if [ -n "$TARGET_USER" ]; then
+            chown "${TARGET_USER}${TARGET_GROUP:+:$TARGET_GROUP}" "$1" 2>/dev/null || true
+        fi
+    fi
+}
+
+# Enable the filter automatically in the invoking user's VLC config (vlcrc)
+VLC_PREFS_DIR="$TARGET_HOME/Library/Preferences/org.videolan.vlc"
 VLCRC="$VLC_PREFS_DIR/vlcrc"
-mkdir -p "$VLC_PREFS_DIR"
+ensure_dir "$TARGET_HOME/Library"
+ensure_dir "$TARGET_HOME/Library/Preferences"
+ensure_dir "$VLC_PREFS_DIR"
 
 echo "Enabling Smooth Motion & HDR in $VLCRC..."
 TMP_RC="$VLCRC.tmp.$$"
 if [ -f "$VLCRC" ]; then
     awk '
-    BEGIN { found = 0 }
-    !found && /^[ \t]*#?[ \t]*video-filter[ \t]*=/ {
-        found = 1
-        line = $0
-        sub(/\r$/, "", line)
-        sub(/^[^=]*=/, "", line)
-        gsub(/^[ \t]+|[ \t]+$/, "", line)
-        if (line == "") {
-            print "video-filter=postproc"
-        } else {
-            n = split(line, parts, ":")
-            has = 0
-            for (i = 1; i <= n; i++) {
-                if (parts[i] == "postproc") {
-                    has = 1
-                    break
+    {
+        lines[NR] = $0
+        if ($0 ~ /^[ \t]*video-filter[ \t]*=/) {
+            has_active = 1
+        } else if ($0 ~ /^[ \t]*#[ \t]*video-filter[ \t]*=/) {
+            last_comment = NR
+        }
+    }
+    END {
+        for (idx = 1; idx <= NR; idx++) {
+            line = lines[idx]
+            if ((has_active && line ~ /^[ \t]*video-filter[ \t]*=/) || (!has_active && idx == last_comment)) {
+                sub(/\r$/, "", line)
+                sub(/^[^=]*=/, "", line)
+                n = split(line, parts, ":")
+                out = ""
+                has = 0
+                for (i = 1; i <= n; i++) {
+                    gsub(/^[ \t]+|[ \t]+$/, "", parts[i])
+                    if (parts[i] != "") {
+                        if (parts[i] == "postproc") has = 1
+                        out = (out == "" ? parts[i] : out ":" parts[i])
+                    }
                 }
-            }
-            if (has) {
-                print "video-filter=" line
+                if (!has) {
+                    out = (out == "" ? "postproc" : out ":postproc")
+                }
+                print "video-filter=" out
             } else {
-                print "video-filter=" line ":postproc"
+                print line
             }
         }
-        next
-    }
-    { print }
-    END {
-        if (!found) {
+        if (!has_active && last_comment == 0) {
             print "video-filter=postproc"
         }
     }
@@ -99,6 +155,9 @@ else
     printf 'video-filter=postproc\n' > "$TMP_RC"
 fi
 mv "$TMP_RC" "$VLCRC"
+if [ -n "$TARGET_USER" ]; then
+    chown "${TARGET_USER}${TARGET_GROUP:+:$TARGET_GROUP}" "$VLCRC" 2>/dev/null || true
+fi
 
 # Check for Vulkan / MoltenVK runtime
 HAS_VULKAN=0
