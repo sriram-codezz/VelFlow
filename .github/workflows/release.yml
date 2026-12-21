@@ -227,11 +227,11 @@ jobs:
           path: dist/vlc-smooth-hdr-macos-x64.tar.gz
 
   release:
-    name: Publish Release
-    needs: [windows, linux, macos]
+    name: Publish Release (Windows + Linux)
+    needs: [windows, linux]
     runs-on: ubuntu-latest
     steps:
-      - name: Download all release packages
+      - name: Download Windows & Linux release packages
         uses: actions/download-artifact@v4
         with:
           path: release-assets
@@ -243,8 +243,6 @@ jobs:
           sha256sum \
             vlc-smooth-hdr-windows-x64.zip \
             vlc-smooth-hdr-linux-x64.tar.gz \
-            vlc-smooth-hdr-macos-arm64.tar.gz \
-            vlc-smooth-hdr-macos-x64.tar.gz \
             > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -259,11 +257,10 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          name: "Smooth Motion & HDR for VLC ${{ github.ref_name }}"
           files: |
             release-assets/vlc-smooth-hdr-windows-x64.zip
             release-assets/vlc-smooth-hdr-linux-x64.tar.gz
-            release-assets/vlc-smooth-hdr-macos-arm64.tar.gz
-            release-assets/vlc-smooth-hdr-macos-x64.tar.gz
             release-assets/SHA256SUMS.txt
           body: |
             ## Plug-and-Play Packages for VLC 3.0.x
@@ -273,9 +270,9 @@ jobs:
             | Platform | Archive | Install | Uninstall | Portable (No Install) |
             |---|---|---|---|---|
             | **Windows (64-bit)** | `vlc-smooth-hdr-windows-x64.zip` | Double-click `install.bat` | Double-click `uninstall.bat` | Drag a video onto `play.bat` |
+            | **Linux (64-bit)** | `vlc-smooth-hdr-linux-x64.tar.gz` | `./install.sh` | `./uninstall.sh` | `./play.sh video.mkv` |
             | **macOS (Apple Silicon)** | `vlc-smooth-hdr-macos-arm64.tar.gz` | Double-click `install.command` | Double-click `uninstall.command` | `./play.sh video.mkv` |
             | **macOS (Intel)** | `vlc-smooth-hdr-macos-x64.tar.gz` | Double-click `install.command` | Double-click `uninstall.command` | `./play.sh video.mkv` |
-            | **Linux (64-bit)** | `vlc-smooth-hdr-linux-x64.tar.gz` | `./install.sh` | `./uninstall.sh` | `./play.sh video.mkv` |
 
             After installing, simply open any video in VLC normally. Adjust settings in VLC under **Tools → Preferences → Show settings: All → Video → Filters → Smooth**.
 
@@ -287,3 +284,35 @@ jobs:
 
             ### Checksums
             Verify downloads with `SHA256SUMS.txt`.
+
+  macos-release:
+    name: Attach macOS Packages to Release
+    needs: [release, macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release packages
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Regenerate combined SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum \
+            vlc-smooth-hdr-windows-x64.zip \
+            vlc-smooth-hdr-linux-x64.tar.gz \
+            vlc-smooth-hdr-macos-arm64.tar.gz \
+            vlc-smooth-hdr-macos-x64.tar.gz \
+            > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attach macOS assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/vlc-smooth-hdr-macos-arm64.tar.gz
+            release-assets/vlc-smooth-hdr-macos-x64.tar.gz
+            release-assets/SHA256SUMS.txt
