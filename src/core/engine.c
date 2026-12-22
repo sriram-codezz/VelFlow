@@ -129,12 +129,13 @@ struct engine
     struct image y[2], uv[2];           /* per slot */
     struct image pyr[2][MAX_LEVELS + 1];
     struct image raw[2][MAX_LEVELS + 1], mv[2][MAX_LEVELS + 1]; /* fwd, bwd */
-    struct image field_raw, field;
+    struct image field_raw[ENGINE_MAX_OUT], field[ENGINE_MAX_OUT];
 
     /* Indexed by the slot that holds the current picture */
     VkDescriptorSet s_lut, s_import[2], s_down[2][MAX_LEVELS + 1];
     VkDescriptorSet s_search[2][2][MAX_LEVELS + 1], s_median[2][MAX_LEVELS + 1];
-    VkDescriptorSet s_project[2], s_field, s_warp[2];
+    VkDescriptorSet s_project[2][ENGINE_MAX_OUT], s_field[ENGINE_MAX_OUT],
+                    s_warp[2][ENGINE_MAX_OUT];
 
     int slot;
     int pushed;                         /* pictures seen, up to 2 */
@@ -653,7 +654,7 @@ static bool make_objects(engine_t *e)
       || !make_pipeline(e, P_PROJECT, project_spv, sizeof(project_spv))))
         return false;
 
-    enum { SETS = 80 };
+    enum { SETS = 64 + 6 * ENGINE_MAX_OUT };
     const VkDescriptorPoolSize ps[] = {
         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SETS * 2 },
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SETS * 5 },
@@ -720,9 +721,14 @@ static bool make_resources(engine_t *e)
         }
     }
     /* Always present, as the warp shader refers to it */
-    if (!make_image(e, &e->field_raw, half(w, 3), half(h, 3), field_format)
-     || !make_image(e, &e->field, half(w, 3), half(h, 3), field_format))
+    if (!make_image(e, &e->field[0], half(w, 3), half(h, 3), field_format))
         return false;
+    for (int i = 0; e->cfg.interpolate && i < ENGINE_MAX_OUT; i++)
+    {
+        if (!make_image(e, &e->field_raw[i], half(w, 3), half(h, 3), field_format)
+         || (i > 0 && !make_image(e, &e->field[i], half(w, 3), half(h, 3), field_format)))
+            return false;
+    }
 
 #undef IN
 #define IN(...) (const struct image *const [5]){ __VA_ARGS__ }
@@ -730,11 +736,14 @@ static bool make_resources(engine_t *e)
     {
         const int p = !s;
         if (!make_set(e, &e->s_import[s], &e->in, &e->out, IN(&e->lut),
-                      &e->y[s], &e->uv[s])
-         || !make_set(e, &e->s_warp[s], NULL, &e->out,
-                      IN(&e->y[p], &e->y[s], &e->uv[p], &e->uv[s], &e->field),
-                      NULL, NULL))
+                      &e->y[s], &e->uv[s]))
             return false;
+        for (int i = 0; i < ENGINE_MAX_OUT; i++)
+            if (!make_set(e, &e->s_warp[s][i], NULL, &e->out,
+                          IN(&e->y[p], &e->y[s], &e->uv[p], &e->uv[s],
+                             e->cfg.interpolate ? &e->field[i] : &e->field[0]),
+                          NULL, NULL))
+                return false;
         if (!e->cfg.interpolate)
             continue;
         for (int k = 1; k <= e->levels; k++)
@@ -752,13 +761,19 @@ static bool make_resources(engine_t *e)
                               &e->raw[d][k], NULL))
                     return false;
         }
-        if (!make_set(e, &e->s_project[s], NULL, NULL,
-                      IN(&e->pyr[p][1], &e->pyr[s][1], &e->mv[0][1], &e->mv[1][1]),
-                      &e->field_raw, NULL))
-            return false;
+        for (int i = 0; i < ENGINE_MAX_OUT; i++)
+            if (!make_set(e, &e->s_project[s][i], NULL, NULL,
+                          IN(&e->pyr[p][1], &e->pyr[s][1], &e->mv[0][1], &e->mv[1][1]),
+                          &e->field_raw[i], NULL))
+                return false;
     }
-    return make_set(e, &e->s_lut, NULL, NULL, NULL, &e->lut, NULL)
-        && make_set(e, &e->s_field, NULL, NULL, IN(&e->field_raw), &e->field, NULL);
+    if (!make_set(e, &e->s_lut, NULL, NULL, NULL, &e->lut, NULL))
+        return false;
+    for (int i = 0; e->cfg.interpolate && i < ENGINE_MAX_OUT; i++)
+        if (!make_set(e, &e->s_field[i], NULL, NULL, IN(&e->field_raw[i]),
+                      &e->field[i], NULL))
+            return false;
+    return true;
 #undef IN
 }
 
@@ -825,8 +840,11 @@ void engine_delete(engine_t *e)
             }
         }
         free_image(e, &e->lut);
-        free_image(e, &e->field_raw);
-        free_image(e, &e->field);
+        for (int i = 0; i < ENGINE_MAX_OUT; i++)
+        {
+            free_image(e, &e->field_raw[i]);
+            free_image(e, &e->field[i]);
+        }
         free_buffer(e, &e->in);
         free_buffer(e, &e->out);
         for (int i = 0; i < P_COUNT; i++)
@@ -934,7 +952,7 @@ static void profile_end(engine_t *e)
 
 static void init_layouts(engine_t *e)
 {
-    VkImageMemoryBarrier b[2 * (2 + 3 * (MAX_LEVELS + 1)) + 3];
+    VkImageMemoryBarrier b[2 * (2 + 3 * (MAX_LEVELS + 1)) + 1 + 2 * ENGINE_MAX_OUT];
     const struct image *all[sizeof(b) / sizeof(b[0])];
     int n = 0;
     for (int s = 0; s < 2; s++)
@@ -949,8 +967,11 @@ static void init_layouts(engine_t *e)
         }
     }
     all[n++] = &e->lut;
-    all[n++] = &e->field_raw;
-    all[n++] = &e->field;
+    for (int i = 0; i < ENGINE_MAX_OUT; i++)
+    {
+        all[n++] = &e->field_raw[i];
+        all[n++] = &e->field[i];
+    }
 
     int m = 0;
     for (int i = 0; i < n; i++)
@@ -1052,39 +1073,60 @@ static void record_search(engine_t *e)
     }
 }
 
-static void record_output(engine_t *e, int index, float t)
+static void record_outputs(engine_t *e, int count, const float *times)
 {
     const struct engine_config *c = &e->cfg;
-    const bool copy = t >= 1.f;
+    bool any_interp = false;
 
-    if (!copy)
+    for (int n = 0; n < count; n++)
     {
-        sync_shaders(e); /* the previous output may still read the field */
-        run(e, P_PROJECT, e->s_project[e->slot], &t, sizeof(t),
-            e->field.w, e->field.h, 8);
+        if (times[n] >= 1.f)
+            continue;
+        any_interp = true;
+        run(e, P_PROJECT, e->s_project[e->slot][n], &times[n], sizeof(times[n]),
+            e->field[n].w, e->field[n].h, 8);
+    }
+    if (any_interp)
+    {
         sync_shaders(e);
-        run(e, P_MEDIAN, e->s_field, NULL, 0, e->field.w, e->field.h, 8);
+        for (int n = 0; n < count; n++)
+        {
+            if (times[n] >= 1.f)
+                continue;
+            run(e, P_MEDIAN, e->s_field[n], NULL, 0,
+                e->field[n].w, e->field[n].h, 8);
+        }
         sync_shaders(e);
     }
-    for (int i = 0; i < 2; i++)
+    for (int n = 0; n < count; n++)
     {
-        const int base = e->frame_size * index;
-        struct warp_pc pc = {
-            .size = { half(c->width, i), half(c->height, i) },
-            .offset = { (base + e->offset[i]) / 4, (base + e->offset[2]) / 4 },
-            .pitch = e->stride[i] / 4, .chroma = i, .semiplanar = c->semiplanar,
-            .wide = e->bps == 2, .shift = c->shift,
-            .maxcode = (1 << c->bits) - 1, .t = t, .copy = copy,
-            .fast = e->fast, .drawn = e->cfg.drawn,
-        };
-        run(e, P_WARP, e->s_warp[e->slot], &pc, sizeof(pc),
-            half(pc.size[0], 2), pc.size[1], 16);
+        const bool copy = times[n] >= 1.f;
+        const size_t base = e->frame_size * (size_t)n;
+        for (int i = 0; i < 2; i++)
+        {
+            struct warp_pc pc = {
+                .size = { half(c->width, i), half(c->height, i) },
+                .offset = { (int32_t)((base + e->offset[i]) / 4),
+                            (int32_t)((base + e->offset[2]) / 4) },
+                .pitch = e->stride[i] / 4, .chroma = i, .semiplanar = c->semiplanar,
+                .wide = e->bps == 2, .shift = c->shift,
+                .maxcode = (1 << c->bits) - 1, .t = times[n], .copy = copy,
+                .fast = e->fast, .drawn = e->cfg.drawn,
+            };
+            run(e, P_WARP, e->s_warp[e->slot][n], &pc, sizeof(pc),
+                half(pc.size[0], 2), pc.size[1], 16);
+        }
     }
 }
 
 static void copy_rows(uint8_t *dst, int dst_pitch, const uint8_t *src,
                       int src_pitch, int row, int lines)
 {
+    if (dst_pitch == src_pitch && dst_pitch == row)
+    {
+        memcpy(dst, src, (size_t)row * lines);
+        return;
+    }
     for (int y = 0; y < lines; y++)
         memcpy(dst + (size_t)y * dst_pitch, src + (size_t)y * src_pitch, row);
 }
@@ -1140,9 +1182,10 @@ bool engine_process(engine_t *e, const struct engine_frame *in, int count,
         record_search(e);
         e->searched = true;
     }
-    for (int i = 0; i < count && !direct; i++)
-        record_output(e, i, t[i]);
-    barrier(e, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+    if (count > 0 && !direct)
+        record_outputs(e, count, t);
+    if (count > 0)
+        barrier(e, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
 
     if (e->EndCommandBuffer(e->cmd) != VK_SUCCESS)
         return false;
@@ -1162,7 +1205,7 @@ bool engine_process(engine_t *e, const struct engine_frame *in, int count,
     profile_end(e);
 #endif
 
-    if (!e->out.coherent)
+    if (count > 0 && !e->out.coherent)
     {
         const VkMappedMemoryRange r = {
             .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,

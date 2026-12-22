@@ -17,6 +17,7 @@
 # define N_(str) (str)
 #endif
 
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,31 +33,36 @@ int poll(struct pollfd *, unsigned, int);
 #include <vlc_filter.h>
 #include <vlc_codec.h>
 #include <vlc_picture.h>
+#include <vlc_picture_pool.h>
 
 #include "../core/analysis.h"
 #include "../core/engine.h"
 #include "display.h"
 
-#define MAX_FPS 120
+#define MAX_FPS 240
 /* Larger gaps are seeks, stalls or slideshows, not motion. */
 #define MAX_GAP (CLOCK_FREQ / 5)
 /* The video is shown this much later than its timestamps. VLC asks for the
  * added pictures only one output frame before the first is due, which is too
- * short for small GPUs. This is below what people notice against the sound. */
-#define LATENCY (CLOCK_FREQ / 50)
+ * short for high-refresh batches (e.g. 24->144 fps). 33 ms stays below what
+ * people notice against the sound while preventing late-frame drops. */
+#define LATENCY (CLOCK_FREQ / 30)
 
 enum { QUALITY_FULL, QUALITY_FAST, QUALITY_OFF };
 
 struct filter_sys_t
 {
-    engine_t   *engine;
-    analysis_t *analysis;
+    engine_t       *engine;
+    analysis_t     *analysis;
+    picture_pool_t *pool;     /* fallback when VLC's 4-slot private_pool is full */
     struct engine_config cfg;
-    bool        started;      /* the engine is created with the first picture */
+    bool            started;  /* the engine is created with the first picture */
 
     bool        interpolate, anime;
-    vlc_tick_t  period;       /* output frame duration */
-    vlc_tick_t  next;         /* next slot on the output grid, source time */
+    double      period;       /* exact output frame duration in ticks */
+    vlc_tick_t  latency;      /* display delay, clamped below source interval */
+    vlc_tick_t  grid_origin;  /* free-running output grid anchor, source time */
+    int64_t     grid_step;    /* next integer slot index from grid_origin */
 
     vlc_tick_t  last;         /* source time of the last picture */
     bool        last_repeat;
@@ -199,11 +205,23 @@ static struct engine_frame Planes(const filter_t *filter, const picture_t *pic)
     return f;
 }
 
+static inline vlc_tick_t GridTime(const filter_sys_t *sys, int64_t step)
+{
+    return sys->grid_origin + (vlc_tick_t)llround((double)step * sys->period);
+}
+
+static inline void GridReset(filter_sys_t *sys, vlc_tick_t origin, int64_t step)
+{
+    sys->grid_origin = origin;
+    sys->grid_step = step;
+}
+
 static void Reset(filter_sys_t *sys)
 {
     if (sys->analysis != NULL)
         analysis_reset(sys->analysis);
-    sys->next = sys->last = sys->from = sys->to = VLC_TICK_INVALID;
+    sys->grid_origin = sys->last = sys->from = sys->to = VLC_TICK_INVALID;
+    sys->grid_step = 0;
     sys->last_repeat = false;
     sys->cut = true;
 }
@@ -221,12 +239,40 @@ static void GiveUp(filter_t *filter, const char *why)
     sys->engine = NULL;
 }
 
-/* Steps quality down when the GPU cannot keep up. */
-static void Pace(filter_t *filter)
+/*
+ * VLC 3.0's static filter private_pool only reserves 4 pictures, which starves
+ * 120/144+ fps, HDR/look, and anime batches. Try VLC's pool silently first,
+ * then overflow into a preallocated local pool so frames are never dropped.
+ */
+static picture_t *AllocPicture(filter_t *filter)
 {
     filter_sys_t *sys = filter->p_sys;
-    const float ms = engine_last_ms(sys->engine);
-    const float budget = (sys->period + LATENCY) / 1000.f - 4.f;
+    picture_t *pic = NULL;
+
+    if (filter->owner.video.buffer_new != NULL)
+        pic = filter->owner.video.buffer_new(filter);
+    if (pic != NULL)
+        return pic;
+
+    if (sys->pool == NULL)
+        sys->pool = picture_pool_NewFromFormat(&filter->fmt_out.video,
+                                               ENGINE_MAX_OUT + 4);
+    if (sys->pool != NULL)
+        pic = picture_pool_Get(sys->pool);
+    if (pic != NULL)
+        return pic;
+
+    return picture_NewFromFormat(&filter->fmt_out.video);
+}
+
+/* Steps quality down when the GPU cannot keep up. */
+static void Pace(filter_t *filter, vlc_tick_t gap)
+{
+    filter_sys_t *sys = filter->p_sys;
+    const float ms = (float)engine_last_ms(sys->engine);
+    const float deadline = (float)(sys->period + sys->latency) / 1000.f - 4.f;
+    const float interval = gap > 0 ? (float)gap / 1000.f - 2.f : deadline;
+    const float budget = __MAX(__MIN(deadline, interval), 8.f);
 
     sys->worst = __MAX(sys->worst, ms);
     if (++sys->samples <= 5) /* GPUs wake up slowly */
@@ -257,7 +303,7 @@ static void Pace(filter_t *filter)
  */
 static bool Render(filter_t *filter, const picture_t *in, const picture_t *props,
                    int count, const float *times, const vlc_tick_t *dates,
-                   picture_t ***tail)
+                   vlc_tick_t gap, picture_t ***tail)
 {
     filter_sys_t *sys = filter->p_sys;
     struct engine_frame out[ENGINE_MAX_OUT], source;
@@ -268,7 +314,7 @@ static bool Render(filter_t *filter, const picture_t *in, const picture_t *props
 
     for (int i = 0; i < count; i++)
     {
-        picture_t *pic = filter_NewPicture(filter);
+        picture_t *pic = AllocPicture(filter);
         if (pic == NULL)
         {
             sys->skipped++;
@@ -298,20 +344,21 @@ static bool Render(filter_t *filter, const picture_t *in, const picture_t *props
         *tail = &pics[i]->p_next;
     }
     if (moving)
-        Pace(filter);
+        Pace(filter, gap);
     return true;
 }
 
 /*
- * Film and video: pictures due after the previous source picture and up to
- * this one. Source pictures on the output grid are shown as they are and
- * realign the grid, so nothing drifts.
+ * Film and video: emits pictures on a steady fractional output grid across
+ * (sys->last, now] without phase-snapping to source timestamps, eliminating
+ * beat-frequency judder on non-integer ratios (23.976/25/30/60 -> 144 fps).
  */
 static picture_t *FilterMotion(filter_t *filter, picture_t *cur, enum change change)
 {
     filter_sys_t *sys = filter->p_sys;
     const vlc_tick_t now = cur->date, gap = now - sys->last;
-    const vlc_tick_t tolerance = sys->period / 8;
+    const vlc_tick_t period_i = (vlc_tick_t)llround(sys->period);
+    const vlc_tick_t tolerance = period_i / 8;
     const bool first = sys->last <= VLC_TICK_INVALID || gap <= 0 || gap > MAX_GAP;
     const bool color = sys->cfg.color != COLOR_COPY;
     float times[ENGINE_MAX_OUT];
@@ -321,41 +368,76 @@ static picture_t *FilterMotion(filter_t *filter, picture_t *cur, enum change cha
 
     /* A source that is already fast enough only needs its colours done */
     const bool smooth = sys->interpolate && sys->quality != QUALITY_OFF && !first
-                     && gap > sys->period + tolerance && change == CHANGE_MOTION;
-    bool show = true;
+                     && gap > period_i + tolerance && change == CHANGE_MOTION;
+    bool pass_cur = false;
+    vlc_tick_t pass_date = now + sys->latency;
 
     if (smooth)
     {
-        for (; sys->next < now - tolerance && n < ENGINE_MAX_OUT - 1;
-             sys->next += sys->period)
-            if (sys->next > sys->last)
+        vlc_tick_t slot = GridTime(sys, sys->grid_step);
+        while (slot <= sys->last)
+            slot = GridTime(sys, ++sys->grid_step);
+
+        for (; slot <= now && n < ENGINE_MAX_OUT;
+             slot = GridTime(sys, ++sys->grid_step))
+        {
+            const float t = (float)(slot - sys->last) / (float)gap;
+            if (t >= 0.995f)
             {
-                times[n] = (float)(sys->next - sys->last) / gap;
-                dates[n++] = sys->next + LATENCY;
+                if (!color)
+                {
+                    pass_cur = true;
+                    pass_date = slot + sys->latency;
+                    sys->grid_step++;
+                    break;
+                }
+                times[n] = 1.f;
+                dates[n++] = slot + sys->latency;
             }
-        show = sys->next <= now + tolerance;
+            else
+            {
+                times[n] = t;
+                dates[n++] = slot + sys->latency;
+            }
+        }
+        /* Never let the grid fall behind if a huge gap exceeded ENGINE_MAX_OUT */
+        while (GridTime(sys, sys->grid_step) <= now)
+            sys->grid_step++;
     }
-    if (show)
+    else
     {
-        sys->next = now + sys->period;
+        if (!first && change == CHANGE_REPEAT
+            && sys->interpolate && sys->quality != QUALITY_OFF
+            && gap > period_i + tolerance)
+        {
+            while (GridTime(sys, sys->grid_step) <= now)
+                sys->grid_step++;
+        }
+        else
+            GridReset(sys, now, 1);
+
         if (color)
         {
             times[n] = 1.f;
-            dates[n++] = now + LATENCY;
+            dates[n++] = now + sys->latency;
         }
+        else
+            pass_cur = true;
     }
 
     /* Without an added picture before or after it, the engine can skip it */
     if ((sys->interpolate && sys->quality != QUALITY_OFF) || color)
-        if (!Render(filter, cur, cur, n, times, dates, &tail))
+        if (!Render(filter, cur, cur, n, n > 0 ? times : NULL,
+                    n > 0 ? dates : NULL, gap, &tail))
         {
             GiveUp(filter, "the GPU stopped responding");
-            show = true;
+            pass_cur = true;
+            pass_date = now + sys->latency;
         }
 
-    if (show && (!color || sys->engine == NULL))
+    if (pass_cur && (!color || sys->engine == NULL))
     {
-        cur->date += LATENCY;
+        cur->date = pass_date;
         *tail = cur;
     }
     else
@@ -372,6 +454,7 @@ static picture_t *FilterAnime(filter_t *filter, picture_t *cur, enum change chan
 {
     filter_sys_t *sys = filter->p_sys;
     const vlc_tick_t now = cur->date, gap = now - sys->last;
+    const vlc_tick_t period_i = (vlc_tick_t)llround(sys->period);
     float times[ENGINE_MAX_OUT];
     vlc_tick_t dates[ENGINE_MAX_OUT];
     picture_t *head = NULL, **tail = &head;
@@ -381,10 +464,10 @@ static picture_t *FilterAnime(filter_t *filter, picture_t *cur, enum change chan
     {
         /* First picture: show it at once, and start the grid from it */
         times[0] = 1.f;
-        dates[0] = now + LATENCY;
-        ok = Render(filter, cur, cur, 1, times, dates, &tail);
+        dates[0] = now + sys->latency;
+        ok = Render(filter, cur, cur, 1, times, dates, 0, &tail);
         sys->from = sys->to = now;
-        sys->next = now + sys->period;
+        GridReset(sys, now, 1);
         sys->cut = true;
         goto done;
     }
@@ -402,29 +485,34 @@ static picture_t *FilterAnime(filter_t *filter, picture_t *cur, enum change chan
 
     /* Everything up to the previous picture can now be shown */
     int n = 0;
-    for (; sys->next <= sys->last && n < ENGINE_MAX_OUT; sys->next += sys->period)
+    for (vlc_tick_t slot = GridTime(sys, sys->grid_step);
+         slot <= sys->last && n < ENGINE_MAX_OUT;
+         slot = GridTime(sys, ++sys->grid_step))
     {
         float t = 1.f;
-        if (sys->next < sys->to)
+        if (slot < sys->to)
         {
             if (sys->cut)
                 continue; /* keep showing the old scene */
-            t = (float)(sys->next - sys->from) / (sys->to - sys->from);
+            t = (float)(slot - sys->from) / (float)(sys->to - sys->from);
             if (t <= 0.f)
                 continue;
             if (t > 0.97f)
                 t = 1.f;
         }
-        else if (sys->next - sys->to >= sys->period)
+        else if (slot - sys->to >= period_i)
             continue; /* already showing this drawing */
         times[n] = t;
-        dates[n++] = sys->next + gap + LATENCY;
+        dates[n++] = slot + gap + sys->latency;
     }
-    ok = Render(filter, in, cur, n, times, dates, &tail);
+    while (GridTime(sys, sys->grid_step) <= sys->last)
+        sys->grid_step++;
+    ok = Render(filter, in, cur, n, n > 0 ? times : NULL,
+                n > 0 ? dates : NULL, gap, &tail);
 
     if (ok && !sys->last_repeat && !repeat)
     {
-        ok = Render(filter, cur, cur, 0, NULL, NULL, &tail);
+        ok = Render(filter, cur, cur, 0, NULL, NULL, gap, &tail);
         sys->from = sys->last;
         sys->to = now;
         sys->cut = change == CHANGE_CUT;
@@ -461,6 +549,12 @@ static picture_t *Filter(filter_t *filter, picture_t *cur)
     sys->in++;
     if (cur->date == sys->last)
         Reset(sys); /* VLC redisplays a picture after settings change */
+    if (sys->in == 2 && sys->last > VLC_TICK_INVALID)
+    {
+        const vlc_tick_t gap = cur->date - sys->last;
+        if (gap > 0 && gap <= MAX_GAP && sys->latency > gap * 3 / 4)
+            sys->latency = gap * 3 / 4;
+    }
 
     const bool anime = sys->anime && sys->quality != QUALITY_OFF;
     const enum change change = analysis_push(sys->analysis, cur->p[0].p_pixels,
@@ -570,23 +664,32 @@ static int Open(vlc_object_t *obj)
 
     SetupColor(filter, &cfg);
 
-    int fps = var_InheritInteger(filter, "smooth-fps");
-    if (fps <= 0)
+    double fps = (double)var_InheritInteger(filter, "smooth-fps");
+    if (fps <= 0.0)
     {
         fps = display_refresh_rate();
-        if (fps <= 0)
-            fps = 60;
-        while (fps > MAX_FPS) /* every second refresh of a 144 Hz screen */
-            fps /= 2;
+        if (fps <= 0.0)
+            fps = 60.0;
+        while (fps > MAX_FPS + 0.5)
+            fps *= 0.5;
     }
-    fps = __MAX(fps, 24);
+    if (fps < 24.0)
+        fps = 24.0;
 
     sys->interpolate = MotionWanted(obj, &sys->anime)
         && fmt->i_visible_height <= var_InheritInteger(filter, "smooth-max-height");
     sys->anime &= sys->interpolate;
     cfg.interpolate = sys->interpolate;
     cfg.drawn = sys->anime;
-    sys->period = CLOCK_FREQ / fps;
+    sys->period = (double)CLOCK_FREQ / fps;
+    sys->latency = LATENCY;
+    if (fmt->i_frame_rate > 0 && fmt->i_frame_rate_base > 0)
+    {
+        const vlc_tick_t src = (vlc_tick_t)((uint64_t)CLOCK_FREQ
+                             * fmt->i_frame_rate_base / fmt->i_frame_rate);
+        if (src > 0 && sys->latency > src * 3 / 4)
+            sys->latency = src * 3 / 4;
+    }
     sys->cfg = cfg;
     sys->analysis = analysis_new(cfg.width, cfg.height, cfg.bits, cfg.shift > 0);
     if (sys->analysis == NULL)
@@ -599,7 +702,7 @@ static int Open(vlc_object_t *obj)
     Reset(sys);
     filter->pf_video_filter = Filter;
     filter->pf_flush = Flush;
-    msg_Info(filter, "%dx%d %4.4s, motion %s, %d fps", cfg.width, cfg.height,
+    msg_Info(filter, "%dx%d %4.4s, motion %s, %.2f fps", cfg.width, cfg.height,
              (const char *)&fmt->i_chroma,
              !sys->interpolate ? "off" : sys->anime ? "anime" : "on", fps);
     return VLC_SUCCESS;
@@ -615,6 +718,8 @@ static void Close(vlc_object_t *obj)
                  ", repeats %"PRIu64", cuts %"PRIu64"; %.1f ms average, "
                  "%.1f ms worst, quality %d", sys->in, sys->made, sys->skipped,
                  sys->repeats, sys->cuts, sys->cost, sys->worst, sys->quality);
+    if (sys->pool != NULL)
+        picture_pool_Release(sys->pool);
     engine_delete(sys->engine);
     analysis_delete(sys->analysis);
     free(sys);

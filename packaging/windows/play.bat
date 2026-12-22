@@ -57,7 +57,7 @@ set "EXTRA="
 
 :parse
 if "%~1"=="--anime" (
-    set "EXTRA=%EXTRA% --smooth-motion=anime --audio-desync=50"
+    set "EXTRA=%EXTRA% --smooth-motion=anime --audio-desync=75"
     shift /1
     goto parse
 )

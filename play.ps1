@@ -44,7 +44,7 @@ while ($ParsingFlags -and $Idx -lt $args.Count) {
     switch ($args[$Idx]) {
         '--anime' {
             $ExtraArgs += '--smooth-motion=anime'
-            $ExtraArgs += '--audio-desync=50'
+            $ExtraArgs += '--audio-desync=75'
             $Idx++
         }
         '--look' {

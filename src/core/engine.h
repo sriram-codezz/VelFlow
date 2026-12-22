@@ -7,7 +7,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define ENGINE_MAX_OUT 6
+#define ENGINE_MAX_OUT 12
 
 enum engine_color { COLOR_COPY, COLOR_SDR, COLOR_PQ, COLOR_HLG };
 enum engine_matrix { MATRIX_709, MATRIX_601, MATRIX_2020 };
