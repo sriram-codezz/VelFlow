@@ -1,26 +1,72 @@
 # VelFlow
 
-**Razor-sharp HDR Glow & silky 60–120 fps motion** — built as a side-by-side suite for **VLC Media Player** and **YouTube**.
+**Razor-sharp HDR Glow & silky 60–120 fps motion** — a side-by-side suite for **YouTube** and **VLC Media Player**.
 
-Inspired by Lord Murugan's *Vel* (sharpness & speed) and *Flow* (buttery high-frame-rate motion), VelFlow runs 100% locally on your own device with zero setup headaches.
+Inspired by Lord Murugan's *Vel* (sharpness & speed) and *Flow* (buttery high-frame-rate motion), VelFlow runs **100% locally** on your device — **zero coding, zero compilers, no MinGW or terminal setup**.
 
-| Project | Folder | What It Does |
+| What's Included | Folder | Highlights |
 |---|---|---|
-| **VelFlow for VLC** | [`vlc-plugin/`](vlc-plugin/) | Native Vulkan GPU **motion interpolation up to 120 fps** + **HDR10/HLG to SDR** tone mapping + picture controls for VLC 3.0.x |
-| **VelFlow for YouTube** | [`yt-extension/`](yt-extension/) | Browser extension (Chrome, Edge, Brave, Firefox) with live **HDR Glow, Anime Pop, Cinema & Vel Sharpness** + **1-click "Open in VLC"** bridge |
+| **VelFlow for YouTube** | [`yt-extension/`](yt-extension/) | Live **HDR Glow, Anime Pop, Cinema, Vivid & Vel Sharpness** right inside YouTube + **1-click "Open in VLC"** button |
+| **VelFlow for VLC** | [`vlc-plugin/`](vlc-plugin/) | Native Vulkan GPU **60–120 fps motion interpolation** + **HDR10/HLG to SDR** conversion for VLC 3.0.x |
 
-This is an independent project, not affiliated with or endorsed by VideoLAN or YouTube.
+> [!TIP]
+> **Download everything ready-to-run from [Latest Releases](../../releases/latest)** — no building required.
 
 ---
 
-## 1. Quick Start — VelFlow for VLC (One-Time Setup)
+## YouTube Extension — 30-Second Setup Guide
+
+Enhance every YouTube video live in your browser (Chrome, Edge, Brave, Opera, or Firefox) with **zero extra tools**:
+
+### Step 1: Download & Unzip
+1. Go to the **[Releases Page](../../releases/latest)** and download **`velflow-yt-extension.zip`**.
+2. **Right-click → Extract All** (Windows) or double-click to unzip (macOS/Linux).
+   You will get a folder named `velflow-yt-extension` containing `manifest.json`.
+
+### Step 2: Load Into Your Browser
+
+#### Google Chrome / Brave / Opera
+1. Open your browser's extensions page by typing this in the address bar:
+   - **Chrome:** `chrome://extensions`
+   - **Brave:** `brave://extensions`
+   - **Opera:** `opera://extensions`
+2. Turn **ON** the **Developer mode** toggle in the **top-right corner**.
+3. Click **Load unpacked** (top-left).
+4. Select the extracted **`velflow-yt-extension`** folder (the folder that contains `manifest.json`).
+5. Click the **Extensions puzzle icon** in your browser toolbar and **Pin VelFlow** for 1-click access!
+
+#### Microsoft Edge
+1. Type `edge://extensions` in the address bar and press Enter.
+2. Turn **ON** the **Developer mode** toggle in the **left sidebar**.
+3. Click **Load unpacked** and select the extracted **`velflow-yt-extension`** folder.
+4. Pin **VelFlow** to your toolbar.
+
+#### Mozilla Firefox (109+)
+1. Type `about:debugging#/runtime/this-firefox` in the address bar and press Enter.
+2. Click **Load Temporary Add-on...**
+3. Open the extracted **`velflow-yt-extension`** folder and select **`manifest.json`**.
+
+### Step 3: Use It on Any YouTube Video
+1. Open (or refresh) any YouTube video.
+2. Look at the **YouTube player bar** (bottom-right controls):
+   - **Vel icon** — click to toggle **VelFlow HDR Glow** ON/OFF instantly (or press **`Alt + V`** anytime to compare Before vs. After).
+   - **VLC cone icon** — click to pause YouTube and launch the exact video timestamp in **VLC with 60–120 fps Vulkan smoothing** (requires the one-time VLC setup below).
+3. Click the **VelFlow icon** in your browser toolbar to switch presets (**HDR Glow**, **Anime Pop**, **Cinema**, **Vivid**) or drag sliders live:
+   - `HDR Glow` · `Exposure` · `Contrast` · `Saturation` · `Shadow Lift` · `Vel Sharpness`
+
+> [!NOTE]
+> The YouTube extension works completely **on its own** for live HDR Glow & sharpening. Installing the VLC plugin below is only needed if you also want the **1-click "Open in VLC" 60–120 fps motion interpolation** button.
+
+---
+
+## VLC Plugin — One-Time Setup Guide (60–120 fps + HDR)
 
 ### Requirements
 - **VLC Media Player 3.0.x** (64-bit)
 - **A GPU with Vulkan drivers** (on macOS, MoltenVK / Vulkan runtime). Without Vulkan, videos play normally, unchanged.
 
-### Download & Install
-Download the package for your OS from the **[Releases](../../releases/latest)** page and extract it:
+### Download & Install Once
+Download the package for your OS from **[Releases](../../releases/latest)** and extract it:
 
 | Platform | Download | One-Time Install | Uninstall | Portable (No Install) |
 |---|---|---|---|---|
@@ -29,31 +75,14 @@ Download the package for your OS from the **[Releases](../../releases/latest)** 
 | **macOS (Intel)** | `velflow-vlc-macos-x64.tar.gz` | Double-click `install.command` | Double-click `uninstall.command` | `./play.sh video.mkv` |
 | **Linux (64-bit)** | `velflow-vlc-linux-x64.tar.gz` | Run `./install.sh` | Run `./uninstall.sh` | `./play.sh video.mkv` |
 
-After installing once, **just open any video in VLC normally** — VelFlow runs automatically!
+After running the installer once:
+- **Just open any video in VLC normally** — VelFlow runs automatically!
+- On Windows, `install.bat` also registers the **`velflow://`** bridge automatically so the YouTube extension's **"Open in VLC"** button works right away.
 
 ### Adjust Settings Inside VLC
 - **Windows / Linux:** **Tools → Preferences → Show settings: All → Video → Filters → VelFlow**
 - **macOS:** **VLC → Settings → Show All → Video → Filters → VelFlow**
 - For **4K (`2160p`)** motion smoothing on strong GPUs, set **Largest video height to smooth** to `2160`.
-
----
-
-## 2. Quick Start — VelFlow for YouTube (Browser Extension)
-
-Enhance YouTube directly in your browser and hand off any video to VLC in one click:
-
-1. Download **`velflow-yt-extension.zip`** from **[Releases](../../releases/latest)** and extract it.
-2. **Chrome / Edge / Brave / Opera:**
-   - Open `chrome://extensions` (or `edge://extensions` / `brave://extensions`).
-   - Turn on **Developer mode** (top-right).
-   - Click **Load unpacked** and select the extracted `velflow-yt-extension` folder.
-3. **Firefox (109+):**
-   - Open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on...** → pick `manifest.json`.
-
-### Features on YouTube
-- **Live GPU Presets:** `HDR Glow`, `Anime Pop`, `Cinema`, `Vivid`, plus custom sliders (`HDR Glow`, `Exposure`, `Contrast`, `Saturation`, `Shadow Lift`, `Vel Sharpness`).
-- **Player Bar Controls:** Click the **Vel** icon in YouTube's player bar (or press **`Alt + V`**) to compare Before/After instantly.
-- **1-Click "Open in VLC" Bridge:** Click the **VLC icon** in the YouTube player bar or extension popup to pause YouTube and open the exact timestamp in VLC with VelFlow 60–120 fps Vulkan smoothing (automatically registered by Windows `install.bat`).
 
 ---
 
@@ -74,8 +103,8 @@ When using `play.bat` (Windows) or `./play.sh` (Linux/macOS):
 
 ## Developers
 
-Want to compile the VLC plugin from source or hack on the YouTube extension? See [BUILDING.md](BUILDING.md).
+Want to compile the VLC plugin from source or modify the YouTube extension? See [BUILDING.md](BUILDING.md).
 
 ## Licence
 
-[LGPL-2.1-or-later](LICENSE)
+[LGPL-2.1-or-later](LICENSE) — independent project, not affiliated with or endorsed by VideoLAN or YouTube.
