@@ -12,8 +12,36 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  yt-extension:
+    name: YouTube Extension
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate manifest & JS syntax
+        run: |
+          python3 -c 'import json; json.load(open("yt-extension/manifest.json"))'
+          for f in yt-extension/background.js yt-extension/content/*.js yt-extension/popup/*.js; do
+            node --check "$f"
+          done
+          test -f yt-extension/icons/icon16.png
+          test -f yt-extension/icons/icon48.png
+          test -f yt-extension/icons/icon128.png
+
+      - name: Package YouTube extension
+        run: |
+          mkdir -p dist/velflow-yt-extension
+          cp -r yt-extension/* dist/velflow-yt-extension/
+          (cd dist && zip -r velflow-yt-extension.zip velflow-yt-extension)
+
+      - name: Upload YouTube extension
+        uses: actions/upload-artifact@v4
+        with:
+          name: velflow-yt-extension
+          path: dist/velflow-yt-extension.zip
+
   linux:
-    name: Linux (x64)
+    name: VLC Plugin — Linux (x64)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -26,29 +54,28 @@ jobs:
 
       - name: Configure & Build
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build
+          cmake -S vlc-plugin -B vlc-plugin/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build vlc-plugin/build
 
       - name: Verify build & packaging scripts
         run: |
-          test -f build/plugins/libsmooth_plugin.so
-          test -x build/color
-          test -x build/quality
-          file build/plugins/libsmooth_plugin.so
-          file build/plugins/libsmooth_plugin.so | grep -q 'x86-64'
-          find packaging -type f \( -name '*.sh' -o -name '*.command' \) -print -exec sh -n {} +
+          test -f vlc-plugin/build/plugins/libvelflow_plugin.so
+          test -x vlc-plugin/build/color
+          test -x vlc-plugin/build/quality
+          file vlc-plugin/build/plugins/libvelflow_plugin.so | grep -q 'x86-64'
+          find vlc-plugin/packaging -type f \( -name '*.sh' -o -name '*.command' \) -print -exec sh -n {} +
 
       - name: Upload Linux plugin
         uses: actions/upload-artifact@v4
         with:
-          name: smooth-plugin-linux-x64
+          name: velflow-vlc-linux-x64-bin
           path: |
-            build/plugins/libsmooth_plugin.so
-            build/color
-            build/quality
+            vlc-plugin/build/plugins/libvelflow_plugin.so
+            vlc-plugin/build/color
+            vlc-plugin/build/quality
 
   windows:
-    name: Windows (x64)
+    name: VLC Plugin — Windows (x64)
     runs-on: windows-latest
     defaults:
       run:
@@ -75,31 +102,30 @@ jobs:
 
       - name: Configure & Build
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          cmake -S vlc-plugin -B vlc-plugin/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DVLC_SDK_DIR=/tmp/vlc/vlc-3.0.23/sdk
-          cmake --build build
+          cmake --build vlc-plugin/build
 
       - name: Verify build & packaging scripts
         run: |
-          test -f build/plugins/libsmooth_plugin.dll
-          test -f build/color.exe
-          test -f build/quality.exe
-          objdump -f build/plugins/libsmooth_plugin.dll | grep -q 'x86-64'
-          objdump -p build/plugins/libsmooth_plugin.dll | grep -E 'DLL Name:'
-          objdump -p build/plugins/libsmooth_plugin.dll | grep -q 'libvlccore.dll'
-          find packaging -type f \( -name '*.sh' -o -name '*.command' \) -print -exec sh -n {} +
+          test -f vlc-plugin/build/plugins/libvelflow_plugin.dll
+          test -f vlc-plugin/build/color.exe
+          test -f vlc-plugin/build/quality.exe
+          objdump -f vlc-plugin/build/plugins/libvelflow_plugin.dll | grep -q 'x86-64'
+          objdump -p vlc-plugin/build/plugins/libvelflow_plugin.dll | grep -q 'libvlccore.dll'
+          find vlc-plugin/packaging -type f \( -name '*.sh' -o -name '*.command' \) -print -exec sh -n {} +
 
       - name: Upload Windows plugin
         uses: actions/upload-artifact@v4
         with:
-          name: smooth-plugin-windows-x64
+          name: velflow-vlc-windows-x64-bin
           path: |
-            build/plugins/libsmooth_plugin.dll
-            build/color.exe
-            build/quality.exe
+            vlc-plugin/build/plugins/libvelflow_plugin.dll
+            vlc-plugin/build/color.exe
+            vlc-plugin/build/quality.exe
 
   macos:
-    name: macOS (arm64 + x64)
+    name: VLC Plugin — macOS (arm64 + x64)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -119,25 +145,24 @@ jobs:
 
       - name: Configure, Build & Verify (arm64 + x64)
         run: |
-          cmake -B build-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          cmake -S vlc-plugin -B vlc-plugin/build-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DVLC_INCLUDE_DIR=/tmp/vlc-src/include \
             -DVLC_CORE_LIB=/Applications/VLC.app/Contents/MacOS/lib/libvlccore.dylib
-          cmake --build build-arm64
+          cmake --build vlc-plugin/build-arm64
 
-          cmake -B build-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          cmake -S vlc-plugin -B vlc-plugin/build-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES=x86_64 \
             -DVLC_INCLUDE_DIR=/tmp/vlc-src/include \
             -DVLC_CORE_LIB=/tmp/vlc-dmg/VLC.app/Contents/MacOS/lib/libvlccore.dylib
-          cmake --build build-x64
+          cmake --build vlc-plugin/build-x64
 
-          file build-arm64/plugins/libsmooth_plugin.dylib | grep -q 'arm64'
-          file build-x64/plugins/libsmooth_plugin.dylib | grep -q 'x86_64'
-          codesign --force --sign - build-arm64/plugins/libsmooth_plugin.dylib
-          codesign --verify build-arm64/plugins/libsmooth_plugin.dylib
-          codesign --force --sign - build-x64/plugins/libsmooth_plugin.dylib
-          codesign --verify build-x64/plugins/libsmooth_plugin.dylib
-          find packaging -type f \( -name '*.sh' -o -name '*.command' \) -print -exec sh -n {} +
+          file vlc-plugin/build-arm64/plugins/libvelflow_plugin.dylib | grep -q 'arm64'
+          file vlc-plugin/build-x64/plugins/libvelflow_plugin.dylib | grep -q 'x86_64'
+          codesign --force --sign - vlc-plugin/build-arm64/plugins/libvelflow_plugin.dylib
+          codesign --verify vlc-plugin/build-arm64/plugins/libvelflow_plugin.dylib
+          codesign --force --sign - vlc-plugin/build-x64/plugins/libvelflow_plugin.dylib
+          codesign --verify vlc-plugin/build-x64/plugins/libvelflow_plugin.dylib
 
       - name: Detach VLC Intel DMG
         if: always()
@@ -145,21 +170,3 @@ jobs:
           if hdiutil info | grep -q '/tmp/vlc-dmg'; then
             hdiutil detach /tmp/vlc-dmg || hdiutil detach -force /tmp/vlc-dmg
           fi
-
-      - name: Upload macOS arm64 plugin
-        uses: actions/upload-artifact@v4
-        with:
-          name: smooth-plugin-macos-arm64
-          path: |
-            build-arm64/plugins/libsmooth_plugin.dylib
-            build-arm64/color
-            build-arm64/quality
-
-      - name: Upload macOS x64 plugin
-        uses: actions/upload-artifact@v4
-        with:
-          name: smooth-plugin-macos-x64
-          path: |
-            build-x64/plugins/libsmooth_plugin.dylib
-            build-x64/color
-            build-x64/quality

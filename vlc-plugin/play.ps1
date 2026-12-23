@@ -11,7 +11,7 @@ $ErrorActionPreference = 'Stop'
 
 $Here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $PluginDir = Join-Path $Here 'build\plugins'
-$PluginDll = Join-Path $PluginDir 'libsmooth_plugin.dll'
+$PluginDll = Join-Path $PluginDir 'libvelflow_plugin.dll'
 
 if (-not (Test-Path $PluginDll)) {
     Write-Error "Plugin not built. Build it first so '$PluginDll' exists."

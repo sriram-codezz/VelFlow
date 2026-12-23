@@ -1,5 +1,5 @@
 #!/bin/sh
-# Uninstalls Smooth Motion & HDR plugin for VLC 3.0.x on macOS.
+# Uninstalls VelFlow plugin for VLC 3.0.x on macOS.
 # Double-click this file in Finder or run it in Terminal.
 set -eu
 
@@ -22,7 +22,7 @@ pause_if_tty() {
 
 VLC_APP="/Applications/VLC.app"
 PLUGINS_DIR="$VLC_APP/Contents/MacOS/plugins"
-TARGET_FILE="$PLUGINS_DIR/libsmooth_plugin.dylib"
+TARGET_FILE="$PLUGINS_DIR/libvelflow_plugin.dylib"
 
 if [ -d "$PLUGINS_DIR" ]; then
     SUDO=""
@@ -116,5 +116,5 @@ if [ -f "$VLCRC" ]; then
 fi
 
 echo ""
-echo "[DONE] Smooth Motion & HDR has been uninstalled."
+echo "[DONE] VelFlow has been uninstalled."
 pause_if_tty

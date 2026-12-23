@@ -1,5 +1,5 @@
 @echo off
-setlocal EnableExtensions
+setlocal EnableExtensions EnableDelayedExpansion
 
 set "SELF_PATH=%~f0"
 
@@ -63,18 +63,21 @@ if not "%ELEV_RC%"=="0" (
 goto user_config
 
 :system_step
-set "TARGET=%VLC_DIR%\plugins\video_filter\libsmooth_plugin.dll"
-if exist "%TARGET%" (
-    del /F /Q "%TARGET%"
-    if exist "%TARGET%" (
-        echo [ERROR] Failed to remove "%TARGET%". Close VLC completely and try again.
-        call :maybe_pause
-        exit /b 1
+set "REMOVED=0"
+for %%F in (libvelflow_plugin.dll libsmooth_plugin.dll) do (
+    set "TARGET=%VLC_DIR%\plugins\video_filter\%%F"
+    if exist "!TARGET!" (
+        del /F /Q "!TARGET!"
+        if exist "!TARGET!" (
+            echo [ERROR] Failed to remove "!TARGET!". Close VLC completely and try again.
+            call :maybe_pause
+            exit /b 1
+        )
+        echo Removed !TARGET!
+        set "REMOVED=1"
     )
-    echo Removed %TARGET%
-) else (
-    echo Plugin DLL was not installed in %VLC_DIR%.
 )
+if "%REMOVED%"=="0" echo VelFlow plugin DLL was not installed in %VLC_DIR%.
 
 if exist "%VLC_DIR%\vlc-cache-gen.exe" (
     echo Updating VLC plugin cache...
@@ -112,8 +115,13 @@ if errorlevel 1 (
     exit /b 1
 )
 
+:: Remove velflow:// URL protocol registration if present
+reg delete "HKCU\Software\Classes\velflow" /f >nul 2>&1
+if exist "%LOCALAPPDATA%\VelFlow\velflow-open.ps1" del /F /Q "%LOCALAPPDATA%\VelFlow\velflow-open.ps1" >nul 2>&1
+rmdir "%LOCALAPPDATA%\VelFlow" >nul 2>&1
+
 echo.
-echo [DONE] Smooth Motion ^& HDR has been uninstalled.
+echo [DONE] VelFlow has been uninstalled.
 echo.
 call :maybe_pause
 exit /b 0

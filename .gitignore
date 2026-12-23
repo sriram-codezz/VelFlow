@@ -1,3 +1,6 @@
 build/
-__pycache__/
+vlc-plugin/build/
+vlc-plugin/build-*/
 dist/
+*.pyc
+__pycache__/

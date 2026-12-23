@@ -1,0 +1,55 @@
+/* VelFlow YouTube player bar controls & toast */
+
+.velflow-ytp-btn {
+  display: inline-flex !important;
+  align-items: center;
+  justify-content: center;
+  width: 40px !important;
+  height: 100% !important;
+  color: rgba(255, 255, 255, 0.78);
+  transition: color 0.18s ease, filter 0.18s ease, transform 0.15s ease;
+  vertical-align: top;
+}
+
+.velflow-ytp-btn:hover {
+  color: #ffffff;
+  transform: scale(1.06);
+}
+
+.velflow-ytp-btn.velflow-active {
+  color: #f59e0b;
+  filter: drop-shadow(0 0 6px rgba(20, 184, 166, 0.75));
+}
+
+.velflow-vlc-btn:hover {
+  color: #2dd4bf;
+  filter: drop-shadow(0 0 6px rgba(45, 212, 191, 0.65));
+}
+
+#velflow-toast {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  z-index: 9999;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: rgba(11, 13, 20, 0.86);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(20, 184, 166, 0.45);
+  color: #f8fafc;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(-6px);
+  transition: opacity 0.2s ease, transform 0.2s ease;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+}
+
+#velflow-toast.velflow-toast-visible {
+  opacity: 1;
+  transform: translateY(0);
+}

@@ -7,8 +7,8 @@ setlocal EnableExtensions
 set "HERE=%~dp0"
 if "%HERE:~-1%"=="\" set "HERE=%HERE:~0,-1%"
 
-if not exist "%HERE%\libsmooth_plugin.dll" (
-    echo [ERROR] libsmooth_plugin.dll not found next to play.bat.
+if not exist "%HERE%\libvelflow_plugin.dll" (
+    echo [ERROR] libvelflow_plugin.dll not found next to play.bat.
     pause
     exit /b 1
 )

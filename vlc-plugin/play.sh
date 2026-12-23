@@ -12,7 +12,7 @@ log=--quiet
 
 case "$(uname -s)" in
     Darwin)
-        plugin_file="$here/build/plugins/libsmooth_plugin.dylib"
+        plugin_file="$here/build/plugins/libvelflow_plugin.dylib"
         if command -v vlc >/dev/null 2>&1; then
             vlc_bin=vlc
         elif [ -x /Applications/VLC.app/Contents/MacOS/VLC ]; then
@@ -23,7 +23,7 @@ case "$(uname -s)" in
         fi
         ;;
     *)
-        plugin_file="$here/build/plugins/libsmooth_plugin.so"
+        plugin_file="$here/build/plugins/libvelflow_plugin.so"
         vlc_bin=vlc
         ;;
 esac

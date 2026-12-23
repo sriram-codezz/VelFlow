@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(vlc-smooth-hdr LANGUAGES C)
+project(velflow-vlc LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -135,7 +135,7 @@ if(BUILD_PLUGIN)
     target_link_libraries(smooth_plugin PRIVATE smooth_core ${VLC_PLUGIN_LIBRARIES})
     target_include_directories(smooth_plugin PRIVATE ${VLC_PLUGIN_INCLUDE_DIRS})
     target_compile_definitions(smooth_plugin PRIVATE
-        MODULE_STRING="smooth"
+        MODULE_STRING="velflow"
         __PLUGIN__
     )
 
@@ -160,7 +160,7 @@ if(BUILD_PLUGIN)
     # VLC expects lib<name>_plugin.{so,dylib,dll}
     set_target_properties(smooth_plugin PROPERTIES
         PREFIX "lib"
-        OUTPUT_NAME "smooth_plugin"
+        OUTPUT_NAME "velflow_plugin"
         LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plugins"
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plugins"
     )

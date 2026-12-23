@@ -1,5 +1,5 @@
 #!/bin/sh
-# Uninstalls Smooth Motion & HDR plugin for VLC 3.0.x on Linux.
+# Uninstalls VelFlow plugin for VLC 3.0.x on Linux.
 set -eu
 
 # Resolve invoking user's home directory (handle sudo cleanly)
@@ -48,7 +48,7 @@ fi
 
 if [ -n "$PLUGINS_DIR" ]; then
     TARGET_DIR="$PLUGINS_DIR/video_filter"
-    TARGET_FILE="$TARGET_DIR/libsmooth_plugin.so"
+    TARGET_FILE="$TARGET_DIR/libvelflow_plugin.so"
 
     SUDO=""
     if [ "$(id -u)" -ne 0 ] && [ -d "$TARGET_DIR" ] && [ ! -w "$TARGET_DIR" ]; then
@@ -147,4 +147,4 @@ if [ -f "$VLCRC" ]; then
 fi
 
 echo ""
-echo "[DONE] Smooth Motion & HDR has been uninstalled."
+echo "[DONE] VelFlow has been uninstalled."

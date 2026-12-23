@@ -1,12 +1,12 @@
 #!/bin/sh
-# Installs Smooth Motion & HDR plugin for VLC 3.0.x on Linux.
+# Installs VelFlow plugin for VLC 3.0.x on Linux.
 set -eu
 
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-PLUGIN_SRC="$HERE/libsmooth_plugin.so"
+PLUGIN_SRC="$HERE/libvelflow_plugin.so"
 
 if [ ! -f "$PLUGIN_SRC" ]; then
-    echo "[ERROR] libsmooth_plugin.so not found next to install.sh." >&2
+    echo "[ERROR] libvelflow_plugin.so not found next to install.sh." >&2
     exit 1
 fi
 
@@ -79,7 +79,7 @@ if [ -z "$PLUGINS_DIR" ]; then
 fi
 
 TARGET_DIR="$PLUGINS_DIR/video_filter"
-TARGET_FILE="$TARGET_DIR/libsmooth_plugin.so"
+TARGET_FILE="$TARGET_DIR/libvelflow_plugin.so"
 
 # Decide whether sudo is needed for installing into the system plugins dir
 SUDO=""
@@ -99,7 +99,7 @@ if [ -n "$SUDO" ] && ! command -v sudo >/dev/null 2>&1; then
     exit 1
 fi
 
-echo "Installing Smooth Motion & HDR plugin into:"
+echo "Installing VelFlow plugin into:"
 echo "  $TARGET_DIR/"
 echo ""
 
@@ -152,7 +152,7 @@ VLCRC="$VLC_CONFIG_DIR/vlcrc"
 ensure_dir "$CONFIG_BASE"
 ensure_dir "$VLC_CONFIG_DIR"
 
-echo "Enabling Smooth Motion & HDR in $VLCRC..."
+echo "Enabling VelFlow in $VLCRC..."
 TMP_RC="$VLCRC.tmp.$$"
 if [ -f "$VLCRC" ]; then
     awk '
@@ -202,6 +202,6 @@ if [ -n "$TARGET_USER" ]; then
 fi
 
 echo ""
-echo "[DONE] Smooth Motion & HDR is installed and enabled!"
+echo "[DONE] VelFlow is installed and enabled!"
 echo "Just open any video in VLC normally."
-echo "To customize settings in VLC: Tools -> Preferences -> Show settings: All -> Video -> Filters -> Smooth"
+echo "To customize settings in VLC: Tools -> Preferences -> Show settings: All -> Video -> Filters -> VelFlow"

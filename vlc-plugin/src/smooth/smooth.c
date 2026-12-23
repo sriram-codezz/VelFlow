@@ -11,7 +11,7 @@
  *****************************************************************************/
 
 #ifndef MODULE_STRING
-# define MODULE_STRING "smooth"
+# define MODULE_STRING "velflow"
 #endif
 #ifndef N_
 # define N_(str) (str)
@@ -88,8 +88,8 @@ static const char *const motion_names[] = {
 };
 
 vlc_module_begin()
-    set_shortname(N_("Smooth"))
-    set_description(N_("Smooth motion and HDR tuning"))
+    set_shortname(N_("VelFlow"))
+    set_description(N_("VelFlow — Smooth motion and HDR tuning"))
     set_category(CAT_VIDEO)
     set_subcategory(SUBCAT_VIDEO_VFILTER)
     set_capability("video filter", 10) /* tried before the stock postproc */

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Portable zero-install launcher for Smooth Motion & HDR on Linux.
+# Portable zero-install launcher for VelFlow on macOS.
 # Works from any folder and installs nothing.
 #
 #   ./play.sh [--anime] [--look] [--debug] VIDEO [VLC options]
@@ -10,15 +10,20 @@
 set -eu
 
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-PLUGIN_FILE="$HERE/libsmooth_plugin.so"
+PLUGIN_FILE="$HERE/libvelflow_plugin.dylib"
 
 if [ ! -f "$PLUGIN_FILE" ]; then
-    echo "[ERROR] libsmooth_plugin.so not found next to play.sh." >&2
+    echo "[ERROR] libvelflow_plugin.dylib not found next to play.sh." >&2
     exit 1
 fi
 
-if ! command -v vlc >/dev/null 2>&1; then
-    echo "[ERROR] VLC was not found in PATH. Install VLC 3.0.x first." >&2
+if [ -x /Applications/VLC.app/Contents/MacOS/VLC ]; then
+    VLC_BIN=/Applications/VLC.app/Contents/MacOS/VLC
+elif command -v vlc >/dev/null 2>&1; then
+    VLC_BIN=vlc
+else
+    echo "[ERROR] VLC 3.0.x was not found at /Applications/VLC.app." >&2
+    echo "Install VLC from https://www.videolan.org/vlc/ first." >&2
     exit 1
 fi
 
@@ -49,4 +54,4 @@ fi
 # $anime and $look are intentionally unquoted to split into separate VLC options
 # shellcheck disable=SC2086
 VLC_PLUGIN_PATH="$HERE${VLC_PLUGIN_PATH:+:$VLC_PLUGIN_PATH}" \
-    exec vlc "$log" --video-filter=postproc $anime $look "$@"
+    exec "$VLC_BIN" "$log" --video-filter=postproc $anime $look "$@"

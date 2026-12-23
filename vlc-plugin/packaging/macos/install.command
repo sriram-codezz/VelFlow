@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs Smooth Motion & HDR plugin for VLC 3.0.x on macOS.
+# Installs VelFlow plugin for VLC 3.0.x on macOS.
 # Double-click this file in Finder or run it in Terminal.
 set -eu
 
@@ -21,13 +21,13 @@ pause_if_tty() {
 }
 
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-PLUGIN_SRC="$HERE/libsmooth_plugin.dylib"
+PLUGIN_SRC="$HERE/libvelflow_plugin.dylib"
 VLC_APP="/Applications/VLC.app"
 PLUGINS_DIR="$VLC_APP/Contents/MacOS/plugins"
-TARGET_FILE="$PLUGINS_DIR/libsmooth_plugin.dylib"
+TARGET_FILE="$PLUGINS_DIR/libvelflow_plugin.dylib"
 
 if [ ! -f "$PLUGIN_SRC" ]; then
-    echo "[ERROR] libsmooth_plugin.dylib not found next to install.command." >&2
+    echo "[ERROR] libvelflow_plugin.dylib not found next to install.command." >&2
     pause_if_tty
     exit 1
 fi
@@ -44,7 +44,7 @@ if [ "$(id -u)" -ne 0 ] && [ ! -w "$PLUGINS_DIR" ]; then
     SUDO="sudo"
 fi
 
-echo "Installing Smooth Motion & HDR plugin into:"
+echo "Installing VelFlow plugin into:"
 echo "  $PLUGINS_DIR/"
 echo ""
 
@@ -110,7 +110,7 @@ ensure_dir "$TARGET_HOME/Library"
 ensure_dir "$TARGET_HOME/Library/Preferences"
 ensure_dir "$VLC_PREFS_DIR"
 
-echo "Enabling Smooth Motion & HDR in $VLCRC..."
+echo "Enabling VelFlow in $VLCRC..."
 TMP_RC="$VLCRC.tmp.$$"
 if [ -f "$VLCRC" ]; then
     awk '
@@ -178,9 +178,9 @@ do
 done
 
 echo ""
-echo "[DONE] Smooth Motion & HDR is installed and enabled!"
+echo "[DONE] VelFlow is installed and enabled!"
 echo "Just open any video in VLC normally."
-echo "To customize settings in VLC: VLC -> Settings -> Show All -> Video -> Filters -> Smooth"
+echo "To customize settings in VLC: VLC -> Settings -> Show All -> Video -> Filters -> VelFlow"
 
 if [ "$HAS_VULKAN" -eq 0 ]; then
     echo ""

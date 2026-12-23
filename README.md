@@ -1,120 +1,80 @@
-# Smooth motion and HDR for VLC
+# VelFlow
 
-A plug-and-play plugin for VLC 3.0.x that runs entirely on your own computer:
+**Razor-sharp HDR Glow & silky 60–120 fps motion** — built as a side-by-side suite for **VLC Media Player** and **YouTube**.
 
-- **Motion interpolation** up to 240 fps (including 144 Hz and 165 Hz displays), matched to your screen's refresh rate
-- **HDR to SDR conversion** (HDR10 and HLG), so HDR videos no longer look washed out
-- **Picture controls**: an optional "HDR look", contrast, saturation and shadows
+Inspired by Lord Murugan's *Vel* (sharpness & speed) and *Flow* (buttery high-frame-rate motion), VelFlow runs 100% locally on your own device with zero setup headaches.
 
-This is an independent project, not affiliated with or endorsed by VideoLAN.
+| Project | Folder | What It Does |
+|---|---|---|
+| **VelFlow for VLC** | [`vlc-plugin/`](vlc-plugin/) | Native Vulkan GPU **motion interpolation up to 120 fps** + **HDR10/HLG to SDR** tone mapping + picture controls for VLC 3.0.x |
+| **VelFlow for YouTube** | [`yt-extension/`](yt-extension/) | Browser extension (Chrome, Edge, Brave, Firefox) with live **HDR Glow, Anime Pop, Cinema & Vel Sharpness** + **1-click "Open in VLC"** bridge |
 
-## Quick Start (Plug-and-Play)
+This is an independent project, not affiliated with or endorsed by VideoLAN or YouTube.
+
+---
+
+## 1. Quick Start — VelFlow for VLC (One-Time Setup)
 
 ### Requirements
-
 - **VLC Media Player 3.0.x** (64-bit)
-- **A GPU with Vulkan drivers** (on macOS, install the MoltenVK / Vulkan runtime, e.g. `brew install molten-vk vulkan-loader`, or the LunarG Vulkan SDK). Without Vulkan, videos play normally, unchanged.
+- **A GPU with Vulkan drivers** (on macOS, MoltenVK / Vulkan runtime). Without Vulkan, videos play normally, unchanged.
 
-### 1. Download
+### Download & Install
+Download the package for your OS from the **[Releases](../../releases/latest)** page and extract it:
 
-Download the package for your operating system from the **Releases** page:
+| Platform | Download | One-Time Install | Uninstall | Portable (No Install) |
+|---|---|---|---|---|
+| **Windows (64-bit)** | `velflow-vlc-windows-x64.zip` | Close VLC, double-click `install.bat` | Double-click `uninstall.bat` | Drag any video onto `play.bat` |
+| **macOS (Apple Silicon)** | `velflow-vlc-macos-arm64.tar.gz` | Double-click `install.command` | Double-click `uninstall.command` | `./play.sh video.mkv` |
+| **macOS (Intel)** | `velflow-vlc-macos-x64.tar.gz` | Double-click `install.command` | Double-click `uninstall.command` | `./play.sh video.mkv` |
+| **Linux (64-bit)** | `velflow-vlc-linux-x64.tar.gz` | Run `./install.sh` | Run `./uninstall.sh` | `./play.sh video.mkv` |
 
-| Platform | Package |
-|---|---|
-| **Windows (64-bit)** | `vlc-smooth-hdr-windows-x64.zip` |
-| **macOS (Apple Silicon)** | `vlc-smooth-hdr-macos-arm64.tar.gz` |
-| **macOS (Intel)** | `vlc-smooth-hdr-macos-x64.tar.gz` |
-| **Linux (64-bit)** | `vlc-smooth-hdr-linux-x64.tar.gz` |
+After installing once, **just open any video in VLC normally** — VelFlow runs automatically!
 
-You can optionally verify your download against `SHA256SUMS.txt` on the Releases page.
+### Adjust Settings Inside VLC
+- **Windows / Linux:** **Tools → Preferences → Show settings: All → Video → Filters → VelFlow**
+- **macOS:** **VLC → Settings → Show All → Video → Filters → VelFlow**
+- For **4K (`2160p`)** motion smoothing on strong GPUs, set **Largest video height to smooth** to `2160`.
 
-### 2. Install (or Run Portably)
+---
 
-Extract the downloaded archive, then choose **Install** (recommended) or **Portable** (zero-install):
+## 2. Quick Start — VelFlow for YouTube (Browser Extension)
 
-#### Windows (64-bit)
-- **Install:** Close VLC if it is running, then double-click `install.bat` (and approve the administrator prompt if shown). After that, just open any video in VLC normally. To remove later, close VLC and double-click `uninstall.bat`.
-- **Portable (no install):** Drag and drop any video file onto `play.bat`, or run `play.bat video.mkv`.
+Enhance YouTube directly in your browser and hand off any video to VLC in one click:
 
-#### macOS (Apple Silicon & Intel)
-- **Install:** Double-click `install.command`. On first run, macOS Gatekeeper may block a downloaded script — right-click `install.command` → **Open** (or run `sh install.command` in Terminal). After installation, just open any video in VLC normally. To remove later, double-click `uninstall.command`.
-  - *Note:* Installing a plugin inside `/Applications/VLC.app` modifies the signed VLC app bundle. If your macOS security policy prevents opening the modified `VLC.app`, run `uninstall.command` and use the portable launcher (`./play.sh`) instead.
-- **Portable (no install):** Run `./play.sh video.mkv` from the extracted folder.
+1. Download **`velflow-yt-extension.zip`** from **[Releases](../../releases/latest)** and extract it.
+2. **Chrome / Edge / Brave / Opera:**
+   - Open `chrome://extensions` (or `edge://extensions` / `brave://extensions`).
+   - Turn on **Developer mode** (top-right).
+   - Click **Load unpacked** and select the extracted `velflow-yt-extension` folder.
+3. **Firefox (109+):**
+   - Open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on...** → pick `manifest.json`.
 
-#### Linux (64-bit)
-- **Install:** Open a terminal in the extracted folder and run:
-  ```sh
-  chmod +x install.sh uninstall.sh play.sh
-  ./install.sh
-  ```
-  After that, just open any video in VLC normally. To remove later, run `./uninstall.sh`.
-  - *Note:* Snap and Flatpak VLC packages run inside read-only sandboxes. If you use Snap or Flatpak VLC, use your distribution's native `vlc` package for installation or run the portable launcher (`./play.sh`) instead.
-- **Portable (no install):** Run `./play.sh video.mkv` from the extracted folder.
+### Features on YouTube
+- **Live GPU Presets:** `HDR Glow`, `Anime Pop`, `Cinema`, `Vivid`, plus custom sliders (`HDR Glow`, `Exposure`, `Contrast`, `Saturation`, `Shadow Lift`, `Vel Sharpness`).
+- **Player Bar Controls:** Click the **Vel** icon in YouTube's player bar (or press **`Alt + V`**) to compare Before/After instantly.
+- **1-Click "Open in VLC" Bridge:** Click the **VLC icon** in the YouTube player bar or extension popup to pause YouTube and open the exact timestamp in VLC with VelFlow 60–120 fps Vulkan smoothing (automatically registered by Windows `install.bat`).
 
-### 3. Adjusting Settings in VLC
+---
 
-Once installed, you can fine-tune the plugin directly inside VLC:
+## Portable CLI Options (VLC)
 
-- **Windows / Linux:** **Tools → Preferences → Show settings: All → Video → Filters → Smooth**
-- **macOS:** **VLC → Settings → Show All → Video → Filters → Smooth**
-
-For 4K (`2160p`) motion smoothing on strong GPUs, set **Largest video height to smooth** to `2160`.
-
-## Portable Launcher & Options
-
-The portable launchers (`play.bat` on Windows, `./play.sh` on macOS and Linux) start VLC with the plugin without modifying your VLC installation:
-
-On Windows:
-
-```bat
-play.bat video.mkv
-play.bat --anime cartoon.mp4
-play.bat --look video.mkv
-play.bat --debug video.mkv
-```
-
-On macOS and Linux:
-
-```sh
-./play.sh video.mkv
-./play.sh --anime cartoon.mp4    # skips repeated drawings
-./play.sh --look video.mkv       # more contrast and colour for non-HDR videos
-./play.sh --debug video.mkv      # shows what the plugin is doing
-```
-
-Extra VLC options can follow the video name:
+When using `play.bat` (Windows) or `./play.sh` (Linux/macOS):
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--smooth-motion` | `motion` | `motion`, `anime` or `off` |
-| `--smooth-fps` | `0` | Target frame rate, up to 240. 0 matches the screen |
-| `--smooth-max-height` | `1440` | Taller videos are not smoothed |
-| `--smooth-hdr`, `--no-smooth-hdr` | on | Convert HDR to SDR |
-| `--smooth-hdr-white` | `203` | SDR white level in nits. Lower is brighter |
-| `--smooth-hdr-peak` | `0` | HDR peak in nits. 0 reads it from the video |
-| `--smooth-exposure` | `1.0` | Brightness before HDR conversion |
-| `--smooth-look` | `0.0` | HDR look for normal videos, 0 to 1 |
-| `--smooth-contrast`, `--smooth-saturation` | `1.0` | 1 is neutral |
-| `--smooth-shadows` | `0.0` | Lifts dark areas, 0 to 1 |
-
-## Known limits
-
-- Very fast movement can leave small specks or torn edges for a moment.
-- If the GPU cannot keep up, quality drops, then smoothing turns off for that video.
-- Smoothing uses software decoding, which needs more CPU.
-- The video is shown about 33 ms late, or about 75 ms in anime mode, where
-  `play.sh` and `play.bat` delay the sound to match.
-- Only 4:2:0 video, 8 or 10 bits. Dolby Vision and HDR10+ metadata are ignored.
-
-## Reporting problems
-
-Please include your GPU, VLC version, the video's resolution and frame rate, and the
-output of `play.bat --debug` (Windows) or `./play.sh --debug` (macOS/Linux) from
-the release package. Remove any private file names first.
+| `--smooth-motion` | `motion` | `motion`, `anime`, or `off` |
+| `--smooth-fps` | `0` | Target frame rate, up to 120 (`0` matches your screen) |
+| `--smooth-max-height` | `1440` | Taller videos are not smoothed (set `2160` for 4K) |
+| `--smooth-hdr`, `--no-smooth-hdr` | on | Convert HDR10/HLG to SDR |
+| `--smooth-hdr-white` | `203` | SDR white level in nits (lower is brighter) |
+| `--smooth-look` | `0.0` | HDR look for normal SDR videos (`0` to `1`) |
+| `--smooth-contrast`, `--smooth-saturation` | `1.0` | `1.0` is neutral |
+| `--smooth-shadows` | `0.0` | Lifts dark areas (`0` to `1`) |
 
 ## Developers
 
-For developers wanting to compile the plugin from source code or run the test suite, see [BUILDING.md](BUILDING.md).
+Want to compile the VLC plugin from source or hack on the YouTube extension? See [BUILDING.md](BUILDING.md).
 
 ## Licence
 

@@ -1,4 +1,4 @@
-Smooth Motion & HDR for VLC 3.0.x (Linux 64-bit)
+VelFlow for VLC 3.0.x (Linux 64-bit)
 ================================================
 
 Requirements:
@@ -22,6 +22,6 @@ Option 2 — Portable (No Install):
   ./play.sh --debug video.mkv      # shows what the plugin is doing
 
 Settings inside VLC:
-  Tools -> Preferences -> Show settings: All -> Video -> Filters -> Smooth
+  Tools -> Preferences -> Show settings: All -> Video -> Filters -> VelFlow
   - For 4K (2160p) motion smoothing on strong GPUs, set
     "Largest video height to smooth" to 2160.

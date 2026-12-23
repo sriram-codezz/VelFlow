@@ -3,7 +3,7 @@ setlocal EnableExtensions
 
 set "HERE=%~dp0"
 set "SELF_PATH=%~f0"
-set "DLL=%HERE%libsmooth_plugin.dll"
+set "DLL=%HERE%libvelflow_plugin.dll"
 
 set "NO_PAUSE=0"
 if "%SMOOTH_NO_PAUSE%"=="1" set "NO_PAUSE=1"
@@ -18,7 +18,7 @@ goto parse_args
 :args_done
 
 if not exist "%DLL%" (
-    echo [ERROR] libsmooth_plugin.dll not found next to install.bat.
+    echo [ERROR] libvelflow_plugin.dll not found next to install.bat.
     call :maybe_pause
     exit /b 1
 )
@@ -81,7 +81,7 @@ if not "%ELEV_RC%"=="0" (
 goto user_config
 
 :system_step
-echo Installing Smooth Motion ^& HDR plugin into:
+echo Installing VelFlow plugin into:
 echo   %VLC_DIR%\plugins\video_filter\
 echo.
 
@@ -94,9 +94,10 @@ if not exist "%VLC_DIR%\plugins\video_filter" (
     )
 )
 
-copy /Y "%DLL%" "%VLC_DIR%\plugins\video_filter\libsmooth_plugin.dll" >nul
+if exist "%VLC_DIR%\plugins\video_filter\libsmooth_plugin.dll" del /F /Q "%VLC_DIR%\plugins\video_filter\libsmooth_plugin.dll" >nul 2>&1
+copy /Y "%DLL%" "%VLC_DIR%\plugins\video_filter\libvelflow_plugin.dll" >nul
 if errorlevel 1 (
-    echo [ERROR] Failed to copy libsmooth_plugin.dll. Close VLC first and try again.
+    echo [ERROR] Failed to copy libvelflow_plugin.dll. Close VLC first and try again.
     call :maybe_pause
     exit /b 1
 )
@@ -118,7 +119,7 @@ if "%SYSTEM_ONLY%"=="1" exit /b 0
 
 :user_config
 :: Enable the filter automatically in the invoking user's VLC config (vlcrc)
-echo Enabling Smooth Motion ^& HDR in VLC settings...
+echo Enabling VelFlow in VLC settings...
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$dir = Join-Path $env:APPDATA 'vlc'; New-Item -ItemType Directory -Force -Path $dir | Out-Null; " ^
   "$rc = Join-Path $dir 'vlcrc'; " ^
@@ -149,10 +150,20 @@ if errorlevel 1 (
     exit /b 1
 )
 
+:: Register velflow:// URL protocol for the VelFlow YouTube extension bridge
+if exist "%HERE%velflow-open.ps1" (
+    echo Registering velflow:// browser bridge...
+    if not exist "%LOCALAPPDATA%\VelFlow" mkdir "%LOCALAPPDATA%\VelFlow"
+    copy /Y "%HERE%velflow-open.ps1" "%LOCALAPPDATA%\VelFlow\velflow-open.ps1" >nul
+    reg add "HKCU\Software\Classes\velflow" /ve /d "URL:VelFlow Protocol" /f >nul 2>&1
+    reg add "HKCU\Software\Classes\velflow" /v "URL Protocol" /d "" /f >nul 2>&1
+    reg add "HKCU\Software\Classes\velflow\shell\open\command" /ve /d "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"%LOCALAPPDATA%\VelFlow\velflow-open.ps1\" \"%%1\"" /f >nul 2>&1
+)
+
 echo.
-echo [DONE] Smooth Motion ^& HDR is installed and enabled!
-echo Just open any video in VLC normally.
-echo To customize settings in VLC: Tools -^> Preferences -^> Show settings: All -^> Video -^> Filters -^> Smooth
+echo [DONE] VelFlow is installed and enabled!
+echo Just open any video in VLC normally, or click "Open in VLC" in the VelFlow YouTube extension.
+echo To customize settings in VLC: Tools -^> Preferences -^> Show settings: All -^> Video -^> Filters -^> VelFlow
 echo.
 call :maybe_pause
 exit /b 0

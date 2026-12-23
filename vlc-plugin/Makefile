@@ -17,7 +17,7 @@ SPV  = $(patsubst shaders/%.comp,build/shaders/%.h,$(wildcard shaders/*.comp))
 CORE = $(wildcard src/core/*.c)
 HDRS = $(wildcard src/*/*.h) $(SPV)
 
-all: build/plugins/libsmooth_plugin.so
+all: build/plugins/libvelflow_plugin.so
 quality: build/quality
 check: build/color
 	build/color
@@ -26,10 +26,10 @@ build/shaders/%.h: shaders/%.comp
 	@mkdir -p $(@D)
 	$(GLSLANG) -V --target-env vulkan1.0 --quiet --vn $*_spv -o $@ $<
 
-build/plugins/libsmooth_plugin.so: $(wildcard src/smooth/*.c) $(CORE) $(HDRS)
+build/plugins/libvelflow_plugin.so: $(wildcard src/smooth/*.c) $(CORE) $(HDRS)
 	@mkdir -p $(@D)
 	$(CC) -std=gnu11 $(CFLAGS) $(WARN) $(VLC_CFLAGS) -Ibuild/shaders -fPIC -shared \
-	    -fvisibility=hidden -DMODULE_STRING='"smooth"' \
+	    -fvisibility=hidden -DMODULE_STRING='"velflow"' \
 	    -o $@ $(filter %.c,$^) $(LDFLAGS) $(VLC_LIBS) -ldl -lm
 
 build/quality build/color: build/%: tests/%.c $(CORE) $(HDRS)

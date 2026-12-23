@@ -1,4 +1,4 @@
-Smooth Motion & HDR for VLC 3.0.x (macOS)
+VelFlow for VLC 3.0.x (macOS)
 =========================================
 
 Requirements:
@@ -27,6 +27,6 @@ Option 2 — Portable (No Install, Leaves VLC.app Untouched):
   ./play.sh --debug video.mkv      # shows what the plugin is doing
 
 Settings inside VLC:
-  VLC -> Settings (Preferences) -> Show All -> Video -> Filters -> Smooth
+  VLC -> Settings (Preferences) -> Show All -> Video -> Filters -> VelFlow
   - For 4K (2160p) motion smoothing on Apple Silicon / strong GPUs, set
     "Largest video height to smooth" to 2160.
