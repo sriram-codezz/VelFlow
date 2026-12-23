@@ -19,18 +19,28 @@ jobs:
       - name: Validate & package YouTube extension
         run: |
           python3 -c 'import json; json.load(open("yt-extension/manifest.json"))'
-          for f in yt-extension/background.js yt-extension/content/*.js yt-extension/popup/*.js; do
+          for f in yt-extension/background.js yt-extension/velflow-youtube.user.js yt-extension/content/*.js yt-extension/popup/*.js; do
             node --check "$f"
           done
-          mkdir -p dist/velflow-yt-extension
-          cp -r yt-extension/* dist/velflow-yt-extension/
+          sh -n yt-extension/install/1-Click-Setup.command
+          sh -n yt-extension/install/1-click-setup.sh
+          mkdir -p dist/store-pkg dist/velflow-yt-extension/extension
+          cp -r yt-extension/manifest.json yt-extension/background.js yt-extension/content yt-extension/popup yt-extension/icons dist/store-pkg/
+          cp -r dist/store-pkg/* dist/velflow-yt-extension/extension/
+          cp yt-extension/install/* yt-extension/README.md dist/velflow-yt-extension/
+          chmod +x dist/velflow-yt-extension/1-Click-Setup.command dist/velflow-yt-extension/1-click-setup.sh
+          (cd dist/store-pkg && zip -r ../velflow-yt-extension-store-chromium.zip .)
+          cp dist/velflow-yt-extension-store-chromium.zip dist/velflow-yt-extension-store-firefox.xpi
           (cd dist && zip -r velflow-yt-extension.zip velflow-yt-extension)
 
       - name: Upload YouTube extension package
         uses: actions/upload-artifact@v4
         with:
           name: velflow-yt-extension
-          path: dist/velflow-yt-extension.zip
+          path: |
+            dist/velflow-yt-extension.zip
+            dist/velflow-yt-extension-store-chromium.zip
+            dist/velflow-yt-extension-store-firefox.xpi
 
   windows:
     name: VLC Plugin — Windows (x64)
@@ -254,6 +264,8 @@ jobs:
             velflow-vlc-windows-x64.zip \
             velflow-vlc-linux-x64.tar.gz \
             velflow-yt-extension.zip \
+            velflow-yt-extension-store-chromium.zip \
+            velflow-yt-extension-store-firefox.xpi \
             > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -267,6 +279,8 @@ jobs:
             release-assets/velflow-vlc-windows-x64.zip
             release-assets/velflow-vlc-linux-x64.tar.gz
             release-assets/velflow-yt-extension.zip
+            release-assets/velflow-yt-extension-store-chromium.zip
+            release-assets/velflow-yt-extension-store-firefox.xpi
             release-assets/SHA256SUMS.txt
           body: |
             ## VelFlow — Plug-and-Play VLC Plugin & YouTube Extension
@@ -309,6 +323,8 @@ jobs:
             velflow-vlc-macos-arm64.tar.gz \
             velflow-vlc-macos-x64.tar.gz \
             velflow-yt-extension.zip \
+            velflow-yt-extension-store-chromium.zip \
+            velflow-yt-extension-store-firefox.xpi \
             > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
 

@@ -14,37 +14,30 @@ Inspired by Lord Murugan's *Vel* (sharpness & speed) and *Flow* (buttery high-fr
 
 ---
 
-## YouTube Extension — 30-Second Setup Guide
+## YouTube Extension — Instant Setup
 
-Enhance every YouTube video live in your browser (Chrome, Edge, Brave, Opera, or Firefox) with **zero extra tools**:
+Enhance every YouTube video live in your browser (Chrome, Edge, Brave, Opera, or Firefox) with **zero coding**:
 
-### Step 1: Download & Unzip
-1. Go to the **[Releases Page](../../releases/latest)** and download **`velflow-yt-extension.zip`**.
-2. **Right-click → Extract All** (Windows) or double-click to unzip (macOS/Linux).
-   You will get a folder named `velflow-yt-extension` containing `manifest.json`.
+### Fastest Way — True 1-Click Install (Userscript)
+If you use **Tampermonkey** or **Violentmonkey** in any browser, click once to install (auto-updates from GitHub):
+- 👉 **[Install VelFlow YouTube Userscript (1-Click)](https://raw.githubusercontent.com/sriram-codezz/vlc-smooth-hdr/main/yt-extension/velflow-youtube.user.js)**
+- Click the **Vel icon** on YouTube to toggle ON/OFF (`Alt + V` for Before/After) · **Right-click** the Vel icon to cycle presets (`HDR Glow` → `Anime Pop` → `Cinema` → `Vivid`) · Click the **VLC icon** to open in VLC at 60–120 fps!
 
-### Step 2: Load Into Your Browser
+### Full Extension (With Sliders & Toolbar Popup) — 1-Click Setup Helper
+1. Download **`velflow-yt-extension.zip`** from **[Releases](../../releases/latest)** and extract it.
+2. Run the setup helper inside the extracted folder:
+   - **Windows:** Double-click **`1-Click-Setup.bat`** — it copies VelFlow to a safe permanent folder, copies the path to your clipboard, and opens your browser's Extensions page automatically! Then just turn ON **Developer mode**, click **Load unpacked**, press **`Ctrl+V`**, and hit **Enter**.
+   - **macOS:** Double-click **`1-Click-Setup.command`** (copies to `Application Support` + clipboard).
+   - **Linux:** Run **`./1-click-setup.sh`** (copies to `~/.local/share/velflow` + clipboard).
 
-#### Google Chrome / Brave / Opera
-1. Open your browser's extensions page by typing this in the address bar:
-   - **Chrome:** `chrome://extensions`
-   - **Brave:** `brave://extensions`
-   - **Opera:** `opera://extensions`
-2. Turn **ON** the **Developer mode** toggle in the **top-right corner**.
-3. Click **Load unpacked** (top-left).
-4. Select the extracted **`velflow-yt-extension`** folder (the folder that contains `manifest.json`).
-5. Click the **Extensions puzzle icon** in your browser toolbar and **Pin VelFlow** for 1-click access!
+<details>
+<summary>Manual browser steps (Chrome / Brave / Opera / Edge / Firefox)</summary>
 
-#### Microsoft Edge
-1. Type `edge://extensions` in the address bar and press Enter.
-2. Turn **ON** the **Developer mode** toggle in the **left sidebar**.
-3. Click **Load unpacked** and select the extracted **`velflow-yt-extension`** folder.
-4. Pin **VelFlow** to your toolbar.
+- **Chrome / Brave / Opera:** Open `chrome://extensions` (`brave://extensions` / `opera://extensions`) → turn ON **Developer mode** (top-right) → **Load unpacked** → pick the `extension` folder (contains `manifest.json`).
+- **Microsoft Edge:** Open `edge://extensions` → turn ON **Developer mode** (left sidebar) → **Load unpacked** → pick the `extension` folder.
+- **Firefox (109+):** Open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on...** → pick `extension/manifest.json`.
 
-#### Mozilla Firefox (109+)
-1. Type `about:debugging#/runtime/this-firefox` in the address bar and press Enter.
-2. Click **Load Temporary Add-on...**
-3. Open the extracted **`velflow-yt-extension`** folder and select **`manifest.json`**.
+</details>
 
 ### Step 3: Use It on Any YouTube Video
 1. Open (or refresh) any YouTube video.

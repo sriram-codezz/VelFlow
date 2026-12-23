@@ -21,24 +21,34 @@ jobs:
       - name: Validate manifest & JS syntax
         run: |
           python3 -c 'import json; json.load(open("yt-extension/manifest.json"))'
-          for f in yt-extension/background.js yt-extension/content/*.js yt-extension/popup/*.js; do
+          for f in yt-extension/background.js yt-extension/velflow-youtube.user.js yt-extension/content/*.js yt-extension/popup/*.js; do
             node --check "$f"
           done
+          sh -n yt-extension/install/1-Click-Setup.command
+          sh -n yt-extension/install/1-click-setup.sh
           test -f yt-extension/icons/icon16.png
           test -f yt-extension/icons/icon48.png
           test -f yt-extension/icons/icon128.png
 
-      - name: Package YouTube extension
+      - name: Package YouTube extension & store bundles
         run: |
-          mkdir -p dist/velflow-yt-extension
-          cp -r yt-extension/* dist/velflow-yt-extension/
+          mkdir -p dist/store-pkg dist/velflow-yt-extension/extension
+          cp -r yt-extension/manifest.json yt-extension/background.js yt-extension/content yt-extension/popup yt-extension/icons dist/store-pkg/
+          cp -r dist/store-pkg/* dist/velflow-yt-extension/extension/
+          cp yt-extension/install/* yt-extension/README.md dist/velflow-yt-extension/
+          chmod +x dist/velflow-yt-extension/1-Click-Setup.command dist/velflow-yt-extension/1-click-setup.sh
+          (cd dist/store-pkg && zip -r ../velflow-yt-extension-store-chromium.zip .)
+          cp dist/velflow-yt-extension-store-chromium.zip dist/velflow-yt-extension-store-firefox.xpi
           (cd dist && zip -r velflow-yt-extension.zip velflow-yt-extension)
 
       - name: Upload YouTube extension
         uses: actions/upload-artifact@v4
         with:
           name: velflow-yt-extension
-          path: dist/velflow-yt-extension.zip
+          path: |
+            dist/velflow-yt-extension.zip
+            dist/velflow-yt-extension-store-chromium.zip
+            dist/velflow-yt-extension-store-firefox.xpi
 
   linux:
     name: VLC Plugin — Linux (x64)
