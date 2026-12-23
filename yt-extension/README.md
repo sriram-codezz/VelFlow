@@ -1,6 +1,6 @@
 # VelFlow — YouTube Extension
 
-Real-time **HDR Glow**, **Anime Pop**, **Cinema**, and **Vel Sharpness** directly inside YouTube — plus a 1-click **Open in VLC** button that hands off the current video (at your exact timestamp) to the VelFlow VLC plugin for full **60–120 fps Vulkan motion interpolation**.
+Real-time **WebGL2 Optical Flow frame interpolation (60–144+ fps)**, **HDR Glow**, **Anime Pop**, **Cinema**, and **Vel Sharpness** directly inside YouTube — plus a 1-click **Open in VLC** button that hands off the current video (at your exact timestamp) to the VelFlow VLC plugin for full **60–120 fps Vulkan motion interpolation**.
 
 ## Install in 30 Seconds (No Coding)
 
@@ -15,6 +15,9 @@ Real-time **HDR Glow**, **Anime Pop**, **Cinema**, and **Vel Sharpness** directl
 2. Click **Load Temporary Add-on...** and select `manifest.json` from the extracted folder.
 
 ## Usage
-- Open any YouTube video: VelFlow adds a **Vel** toggle button and a **VLC** launch button directly to the YouTube player bar.
-- Press **`Alt + V`** anytime to compare Original vs. VelFlow live.
-- Click the **VelFlow** toolbar icon to switch presets (`HDR Glow`, `Anime Pop`, `Cinema`, `Vivid`), fine-tune sliders, or launch the video in VLC.
+- Open any YouTube video: VelFlow adds three controls directly to the YouTube player bar:
+  - **Vel toggle button** — enable/disable VelFlow HDR Glow + Optical Flow instantly (`Alt + V` for Before/After).
+  - **Frame Adjustment button (`AUTO` / `60` / `90` / `120` / `144`)** — click to open the floating **Optical Flow · Frame Adjust** panel (`Alt + F`), or right-click to quick-cycle target frame rate.
+  - **VLC launch button** — optionally hand off the video at your current timestamp to VLC.
+- Inside **Frame Adjust**, switch Optical Flow modes (`Off`, `Film`, `Anime`, `Ultra`), pick Target FPS (`Auto`, `60`, `90`, `120`, `144`), dial **Flow Smoothness**, toggle **Crisp Motion (Catmull-Rom)**, or enable **Split Compare**.
+- Click the **VelFlow** toolbar icon to switch HDR presets (`HDR Glow`, `Anime Pop`, `Cinema`, `Vivid`), adjust optical flow & picture sliders, or launch in VLC.

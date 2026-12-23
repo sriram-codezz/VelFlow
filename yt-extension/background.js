@@ -8,6 +8,11 @@ const VELFLOW_DEFAULTS = {
   saturation: 1.16,
   shadows: 0.14,
   sharpness: 0.20,
+  flowMode: 'film',
+  targetFps: 0,
+  flowStrength: 1.0,
+  catmullRom: true,
+  compareSplit: false,
   vlcMode: 'motion'
 };
 

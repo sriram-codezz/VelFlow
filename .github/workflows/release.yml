@@ -274,7 +274,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          name: "VelFlow ${{ github.ref_name }} — VLC Smooth Motion + YouTube HDR Extension"
+          name: "VelFlow ${{ github.ref_name }} — Optical Flow & HDR Glow (YouTube + VLC)"
           files: |
             release-assets/velflow-vlc-windows-x64.zip
             release-assets/velflow-vlc-linux-x64.tar.gz
@@ -295,9 +295,10 @@ jobs:
             | **macOS (Apple Silicon)** | `velflow-vlc-macos-arm64.tar.gz` | Double-click `install.command` | `./play.sh video.mkv` |
             | **macOS (Intel)** | `velflow-vlc-macos-x64.tar.gz` | Double-click `install.command` | `./play.sh video.mkv` |
 
-            ### 2. YouTube Browser Extension (HDR Glow + 1-Click "Open in VLC" Bridge)
+            ### 2. YouTube Browser Extension (WebGL2 Optical Flow + Frame Adjustment + HDR Glow)
             - Download **`velflow-yt-extension.zip`**, extract it, open `chrome://extensions` (or `edge://extensions` / `brave://extensions`), enable **Developer mode**, and click **Load unpacked**.
-            - Toggle live **HDR Glow / Anime Pop / Cinema / Vel Sharpness** directly on YouTube (`Alt+V` for Before/After), or click the **VLC icon** in the YouTube player bar to launch the video in VLC with VelFlow 60–120 fps motion!
+            - **New in v2.1.0:** Real-time **WebGL2 Optical Flow** frame interpolation (`Off` / `Film` / `Anime` / `Ultra`), **Frame Adjustment button & floating panel** (`Alt+F`) with `Auto` / `60` / `90` / `120` / `144` fps targets, Flow Smoothness slider, Crisp Motion (Catmull-Rom), Split Compare, and live `src → out fps` telemetry — synced across the player bar, toolbar popup, and standalone userscript!
+            - Toggle live **Optical Flow + HDR Glow** with **`Alt+V`**, or click the **VLC icon** to open the video in VLC with 60–120 fps Vulkan motion.
 
             ### Checksums
             Verify downloads with `SHA256SUMS.txt`.

@@ -16,7 +16,7 @@
 }
 
 body {
-  width: 320px;
+  width: 328px;
   background: var(--bg);
   color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -24,10 +24,10 @@ body {
 }
 
 .app {
-  padding: 14px;
+  padding: 13px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
 
 .header {
@@ -124,6 +124,115 @@ body {
   margin-bottom: 8px;
 }
 
+/* Optical Flow Frame Adjustment section */
+.flow-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-color: rgba(20, 184, 166, 0.35);
+}
+
+.flow-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.flow-head .section-label {
+  margin-bottom: 0;
+  color: #5eead4;
+}
+
+.telemetry-pill {
+  font-size: 10px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(20, 184, 166, 0.16);
+  border: 1px solid rgba(45, 212, 191, 0.42);
+  color: #5eead4;
+}
+
+.telemetry-pill.fallback {
+  background: rgba(245, 158, 11, 0.15);
+  border-color: rgba(245, 158, 11, 0.4);
+  color: #fcd34d;
+}
+
+.sub-label {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  margin-bottom: -4px;
+}
+
+.seg {
+  display: grid;
+  gap: 4px;
+}
+
+.seg-4 {
+  grid-template-columns: repeat(4, 1fr);
+}
+
+.seg-5 {
+  grid-template-columns: repeat(5, 1fr);
+}
+
+.seg-btn {
+  background: var(--surface-2);
+  color: #cbd5e1;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 6px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.seg-btn:hover {
+  border-color: rgba(20, 184, 166, 0.55);
+  color: #ffffff;
+}
+
+.seg-btn.active {
+  background: linear-gradient(135deg, rgba(245, 158, 11, 0.25), rgba(20, 184, 166, 0.3));
+  border-color: var(--teal);
+  color: #ffffff;
+}
+
+.toggle-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.chip-btn {
+  background: var(--surface-2);
+  color: #cbd5e1;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 5px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.chip-btn:hover {
+  border-color: rgba(245, 158, 11, 0.5);
+}
+
+.chip-btn.active {
+  border-color: var(--gold);
+  background: rgba(245, 158, 11, 0.2);
+  color: #fde68a;
+}
+
 .presets {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
@@ -155,7 +264,7 @@ body {
 .sliders {
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 8px;
 }
 
 .control-head {

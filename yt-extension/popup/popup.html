@@ -25,7 +25,7 @@
         </div>
         <div>
           <h1>VelFlow</h1>
-          <p class="tagline">HDR Glow &amp; 120 fps VLC Bridge</p>
+          <p class="tagline">Optical Flow 60–144 fps &amp; HDR Glow</p>
         </div>
       </div>
       <label class="switch" title="Enable or disable VelFlow on YouTube (Alt+V)">
@@ -34,8 +34,44 @@
       </label>
     </header>
 
+    <section class="section flow-box">
+      <div class="flow-head">
+        <span class="section-label">Optical Flow · Frame Adjust</span>
+        <span class="telemetry-pill" id="flowStats">Ready</span>
+      </div>
+
+      <div class="seg seg-4" id="flowModes">
+        <button type="button" class="seg-btn" data-flow="off">Off</button>
+        <button type="button" class="seg-btn" data-flow="film">Film</button>
+        <button type="button" class="seg-btn" data-flow="anime">Anime</button>
+        <button type="button" class="seg-btn" data-flow="ultra">Ultra</button>
+      </div>
+
+      <div class="sub-label">Target Frame Rate</div>
+      <div class="seg seg-5" id="fpsTargets">
+        <button type="button" class="seg-btn" data-fps="0">Auto</button>
+        <button type="button" class="seg-btn" data-fps="60">60</button>
+        <button type="button" class="seg-btn" data-fps="90">90</button>
+        <button type="button" class="seg-btn" data-fps="120">120</button>
+        <button type="button" class="seg-btn" data-fps="144">144</button>
+      </div>
+
+      <div class="control">
+        <div class="control-head">
+          <label for="flowStrength">Flow Smoothness</label>
+          <span id="flowStrengthVal">100%</span>
+        </div>
+        <input type="range" id="flowStrength" min="0" max="1" step="0.01">
+      </div>
+
+      <div class="toggle-row">
+        <button type="button" class="chip-btn" id="catmullBtn">Crisp Motion</button>
+        <button type="button" class="chip-btn" id="splitBtn">Split Compare</button>
+      </div>
+    </section>
+
     <section class="section">
-      <div class="section-label">Presets</div>
+      <div class="section-label">HDR Presets</div>
       <div class="presets" id="presets">
         <button type="button" class="preset" data-preset="hdr-glow">HDR Glow</button>
         <button type="button" class="preset" data-preset="anime-pop">Anime Pop</button>
@@ -96,7 +132,7 @@
 
     <section class="section vlc-box">
       <div class="vlc-head">
-        <span class="section-label">Full 60–120 fps Motion (VLC)</span>
+        <span class="section-label">Vulkan Bridge (VLC)</span>
         <div class="mode-pills">
           <button type="button" class="mode-pill" data-mode="motion">Film</button>
           <button type="button" class="mode-pill" data-mode="anime">Anime</button>
@@ -105,11 +141,11 @@
       <button type="button" id="launchVlc" class="vlc-launch-btn">
         Open Current YouTube Video in VLC
       </button>
-      <p class="hint" id="vlcStatus">Requires VelFlow VLC plugin installed once.</p>
+      <p class="hint" id="vlcStatus">Optional: launches video in VLC 60–120 fps.</p>
     </section>
 
     <footer class="footer">
-      <span class="shortcut">Press <kbd>Alt</kbd>+<kbd>V</kbd> for Before/After</span>
+      <span class="shortcut"><kbd>Alt</kbd>+<kbd>F</kbd> Frame · <kbd>Alt</kbd>+<kbd>V</kbd> Compare</span>
       <button type="button" id="resetBtn" class="reset-btn">Reset</button>
     </footer>
   </div>

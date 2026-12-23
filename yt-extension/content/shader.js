@@ -133,9 +133,10 @@
     }
   }
 
-  function applyToVideos(cfg) {
+  function applyToVideos(cfg, opts) {
     const videos = document.querySelectorAll('video');
-    if (!cfg.enabled) {
+    const skip = Boolean(opts && opts.handledByWebGL);
+    if (!cfg.enabled || skip) {
       videos.forEach((v) => {
         if (v.dataset.velflowApplied) {
           v.style.filter = '';
