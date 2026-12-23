@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VelFlow — YouTube HDR Glow & VLC 120fps Bridge
-// @namespace    https://github.com/sriram-codezz/vlc-smooth-hdr
-// @version      2.0.0
+// @namespace    https://github.com/sriram-codezz/VelFlow
+// @version      2.0.1
 // @description  Real-time GPU HDR Glow, Anime Pop, Cinema & Vel Sharpness on YouTube + 1-click Open in VLC (60-120 fps Vulkan motion interpolation).
 // @author       sriram-codezz
 // @match        https://www.youtube.com/*
@@ -9,8 +9,8 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @run-at       document-idle
-// @downloadURL  https://raw.githubusercontent.com/sriram-codezz/vlc-smooth-hdr/main/yt-extension/velflow-youtube.user.js
-// @updateURL    https://raw.githubusercontent.com/sriram-codezz/vlc-smooth-hdr/main/yt-extension/velflow-youtube.user.js
+// @downloadURL  https://raw.githubusercontent.com/sriram-codezz/VelFlow/main/yt-extension/velflow-youtube.user.js
+// @updateURL    https://raw.githubusercontent.com/sriram-codezz/VelFlow/main/yt-extension/velflow-youtube.user.js
 // ==/UserScript==
 
 (() => {

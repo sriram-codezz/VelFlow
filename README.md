@@ -20,7 +20,7 @@ Enhance every YouTube video live in your browser (Chrome, Edge, Brave, Opera, or
 
 ### Fastest Way — True 1-Click Install (Userscript)
 If you use **Tampermonkey** or **Violentmonkey** in any browser, click once to install (auto-updates from GitHub):
-- 👉 **[Install VelFlow YouTube Userscript (1-Click)](https://raw.githubusercontent.com/sriram-codezz/vlc-smooth-hdr/main/yt-extension/velflow-youtube.user.js)**
+- 👉 **[Install VelFlow YouTube Userscript (1-Click)](https://raw.githubusercontent.com/sriram-codezz/VelFlow/main/yt-extension/velflow-youtube.user.js)**
 - Click the **Vel icon** on YouTube to toggle ON/OFF (`Alt + V` for Before/After) · **Right-click** the Vel icon to cycle presets (`HDR Glow` → `Anime Pop` → `Cinema` → `Vivid`) · Click the **VLC icon** to open in VLC at 60–120 fps!
 
 ### Full Extension (With Sliders & Toolbar Popup) — 1-Click Setup Helper
