@@ -297,8 +297,8 @@ jobs:
 
             ### 2. YouTube Browser Extension (WebGL2 Optical Flow + Frame Adjustment + HDR Glow)
             - Download **`velflow-yt-extension.zip`**, extract it, open `chrome://extensions` (or `edge://extensions` / `brave://extensions`), enable **Developer mode**, and click **Load unpacked**.
-            - **New in v2.1.0:** Real-time **WebGL2 Optical Flow** frame interpolation (`Off` / `Film` / `Anime` / `Ultra`), **Frame Adjustment button & floating panel** (`Alt+F`) with `Auto` / `60` / `90` / `120` / `144` fps targets, Flow Smoothness slider, Crisp Motion (Catmull-Rom), Split Compare, and live `src → out fps` telemetry — synced across the player bar, toolbar popup, and standalone userscript!
-            - Toggle live **Optical Flow + HDR Glow** with **`Alt+V`**, or click the **VLC icon** to open the video in VLC with 60–120 fps Vulkan motion.
+            - **New in v2.2.0:** Rebuilt **WebGL2 Optical Flow** pipeline (per-level 3×3 vector median, symmetric midpoint projection + occlusion mask, joint bilateral polish, RGB scene-cut detection, and PLL genlock pacing) to eliminate tearing, ghosting, and judder — plus a **unified, ultra-responsive `Optical Flow` + `HDR Filters` panel** right inside the YouTube player bar button (`Alt+F`) with presets, all 6 live filter sliders, Reset Filters, master ON/OFF, and full event isolation from YouTube!
+            - Toggle live **Optical Flow + HDR Glow** with **`Alt+V`**, right-click the **Vel icon** to open **HDR Filters**, right-click the **FPS pill** to cycle Target FPS, or click the **VLC icon** to open the video in VLC with 60–120 fps Vulkan motion.
 
             ### Checksums
             Verify downloads with `SHA256SUMS.txt`.

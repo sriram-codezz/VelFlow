@@ -1,19 +1,21 @@
 // VelFlow YouTube integration: WebGL2 Optical Flow engine hook, player bar controls,
-// Frame Adjustment button + floating panel, 1-click "Open in VLC" button,
-// SPA navigation watcher, and Alt+V / Alt+F hotkeys.
+// unified tabbed Flow + Filters panel inside the YouTube button itself,
+// instant responsive event isolation, 1-click "Open in VLC", and Alt+V / Alt+F hotkeys.
 
 (() => {
   const api = typeof browser !== 'undefined' ? browser : chrome;
 
+  const PRESETS = {
+    'hdr-glow':  { hdrLook: 0.45, exposure: 1.03, contrast: 1.08, saturation: 1.16, shadows: 0.14, sharpness: 0.20 },
+    'anime-pop': { hdrLook: 0.55, exposure: 1.05, contrast: 1.12, saturation: 1.28, shadows: 0.18, sharpness: 0.45 },
+    cinema:      { hdrLook: 0.35, exposure: 1.00, contrast: 1.10, saturation: 1.06, shadows: 0.08, sharpness: 0.10 },
+    vivid:       { hdrLook: 0.72, exposure: 1.08, contrast: 1.16, saturation: 1.38, shadows: 0.25, sharpness: 0.35 }
+  };
+
   const DEFAULTS = {
     enabled: true,
     preset: 'hdr-glow',
-    hdrLook: 0.45,
-    exposure: 1.03,
-    contrast: 1.08,
-    saturation: 1.16,
-    shadows: 0.14,
-    sharpness: 0.20,
+    ...PRESETS['hdr-glow'],
     flowMode: 'film',
     targetFps: 0,
     flowStrength: 1.0,
@@ -22,11 +24,18 @@
     vlcMode: 'motion'
   };
 
+  const FILTER_SLIDERS = ['hdrLook', 'exposure', 'contrast', 'saturation', 'shadows', 'sharpness'];
   const FPS_CYCLE = [0, 60, 90, 120, 144];
+  const BLOCKED_EVENTS = ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'dblclick', 'touchstart', 'touchmove', 'touchend', 'wheel', 'contextmenu'];
+
   let currentCfg = { ...DEFAULTS };
   let toastTimer = null;
+  let storageTimer = null;
+  let pendingStoragePatch = {};
   let panelOpen = false;
+  let activeTab = 'flow'; // 'flow' | 'filters'
   let lastStats = { active: false, failed: false, reason: '', srcFps: 0, outFps: 0 };
+  let lastObsCheck = 0;
 
   // Stylized Vel (spear) SVG icon for the YouTube player bar
   const VEL_SVG = `
@@ -63,7 +72,7 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       el.classList.remove('velflow-toast-visible');
-    }, 2100);
+    }, 1800);
   }
 
   function getActiveVideo() {
@@ -103,10 +112,47 @@
     return map[p] || 'HDR Glow';
   }
 
-  function savePatch(patch) {
+  function formatSliderVal(key, val) {
+    const n = Number(val);
+    if (key === 'hdrLook' || key === 'shadows' || key === 'sharpness') {
+      return `${Math.round(n * 100)}%`;
+    }
+    return n.toFixed(2);
+  }
+
+  // Stop YouTube player from intercepting clicks, drags, wheel scrolls, or focus inside VelFlow UI
+  function isolateEvents(el, stopContextMenu) {
+    for (const evt of BLOCKED_EVENTS) {
+      if (evt === 'contextmenu' && !stopContextMenu) continue;
+      el.addEventListener(evt, (e) => {
+        e.stopPropagation();
+      }, { passive: evt === 'touchmove' || evt === 'wheel' });
+    }
+  }
+
+  function flushStorage() {
+    if (storageTimer) {
+      clearTimeout(storageTimer);
+      storageTimer = null;
+    }
+    if (Object.keys(pendingStoragePatch).length > 0) {
+      const toWrite = pendingStoragePatch;
+      pendingStoragePatch = {};
+      api.storage.local.set(toWrite);
+    }
+  }
+
+  // Updates UI & GPU immediately on the same frame; debounces storage writes while dragging sliders
+  function savePatch(patch, opts) {
     currentCfg = { ...currentCfg, ...patch };
-    api.storage.local.set(patch);
     applyAll();
+    Object.assign(pendingStoragePatch, patch);
+    if (opts && opts.debounceStorage) {
+      if (storageTimer) clearTimeout(storageTimer);
+      storageTimer = setTimeout(flushStorage, 120);
+    } else {
+      flushStorage();
+    }
   }
 
   function buildVlcUrl(mode) {
@@ -120,9 +166,7 @@
   function launchInVlc(modeOverride) {
     const mode = modeOverride || currentCfg.vlcMode || 'motion';
     const video = getActiveVideo();
-    if (video && !video.paused) {
-      video.pause();
-    }
+    if (video && !video.paused) video.pause();
     const protocolUrl = buildVlcUrl(mode);
     showToast(`VelFlow: Launching in VLC (${mode === 'anime' ? 'Anime' : 'Smooth'} 60–120 fps)...`);
 
@@ -169,6 +213,23 @@
     if (!panel) return;
     panel.classList.toggle('velflow-panel-open', panelOpen);
 
+    // Master power pill
+    const powerBtn = panel.querySelector('#vf-power');
+    if (powerBtn) {
+      const on = Boolean(currentCfg.enabled);
+      powerBtn.classList.toggle('active', on);
+      powerBtn.textContent = on ? 'ON' : 'OFF';
+    }
+
+    // Tabs
+    panel.querySelectorAll('[data-vf-tab]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.vfTab === activeTab);
+    });
+    panel.querySelectorAll('[data-vf-pane]').forEach((pane) => {
+      pane.classList.toggle('active', pane.dataset.vfPane === activeTab);
+    });
+
+    // Flow tab controls
     const flowMode = currentCfg.flowMode || 'film';
     panel.querySelectorAll('[data-vf-mode]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.vfMode === flowMode);
@@ -179,17 +240,33 @@
       btn.classList.toggle('active', Number(btn.dataset.vfFps) === targetFps);
     });
 
-    const slider = panel.querySelector('#vf-strength');
-    const valEl = panel.querySelector('#vf-strength-val');
+    const strengthSlider = panel.querySelector('#vf-strength');
+    const strengthVal = panel.querySelector('#vf-strength-val');
     const pct = Math.round(Math.max(0, Math.min(1, Number(currentCfg.flowStrength ?? 1))) * 100);
-    if (slider) slider.value = String(pct);
-    if (valEl) valEl.textContent = `${pct}%`;
+    if (strengthSlider && document.activeElement !== strengthSlider) {
+      strengthSlider.value = String(pct);
+    }
+    if (strengthVal) strengthVal.textContent = `${pct}%`;
 
     const crispBtn = panel.querySelector('#vf-catmull');
     if (crispBtn) crispBtn.classList.toggle('active', currentCfg.catmullRom !== false);
 
     const splitBtn = panel.querySelector('#vf-split');
     if (splitBtn) splitBtn.classList.toggle('active', Boolean(currentCfg.compareSplit));
+
+    // Filters tab controls
+    panel.querySelectorAll('[data-vf-preset]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.vfPreset === currentCfg.preset);
+    });
+
+    for (const key of FILTER_SLIDERS) {
+      const inp = panel.querySelector(`#vf-f-${key}`);
+      const valEl = panel.querySelector(`#vf-f-${key}-val`);
+      if (inp && document.activeElement !== inp) {
+        inp.value = String(currentCfg[key]);
+      }
+      if (valEl) valEl.textContent = formatSliderVal(key, currentCfg[key]);
+    }
 
     syncTelemetry();
   }
@@ -201,8 +278,8 @@
       toggleBtn.setAttribute(
         'title',
         currentCfg.enabled
-          ? `VelFlow ON (${formatPreset(currentCfg.preset)} + ${formatFlowMode(currentCfg.flowMode)}) — click or Alt+V to toggle`
-          : 'VelFlow OFF — click or Alt+V to enable'
+          ? `VelFlow ON (${formatPreset(currentCfg.preset)} + ${formatFlowMode(currentCfg.flowMode)}) — Click: toggle | Right-click: Filters | Alt+V`
+          : 'VelFlow OFF — Click or Alt+V to enable | Right-click: Filters'
       );
     }
 
@@ -220,7 +297,7 @@
       }
       fpsBtn.setAttribute(
         'title',
-        `VelFlow Frame Adjustment (${formatFlowMode(currentCfg.flowMode)} · ${formatFpsLabel(currentCfg.targetFps)}) — Click: adjust | Right-click: cycle FPS | Alt+F`
+        `VelFlow Flow & Filters (${formatFlowMode(currentCfg.flowMode)} · ${formatFpsLabel(currentCfg.targetFps)}) — Click: open panel | Right-click: cycle FPS | Alt+F`
       );
     }
 
@@ -240,64 +317,137 @@
     panel.id = 'velflow-frame-panel';
     panel.innerHTML = `
       <div class="vf-panel-head">
-        <span class="vf-panel-title">Optical Flow · Frame Adjust</span>
-        <span class="vf-telemetry" id="vf-telemetry">Ready</span>
-      </div>
-
-      <div class="vf-group">
-        <div class="vf-group-label"><span>Optical Flow Mode</span></div>
-        <div class="vf-seg vf-seg-4">
-          <button type="button" class="vf-pill" data-vf-mode="off">Off</button>
-          <button type="button" class="vf-pill" data-vf-mode="film">Film</button>
-          <button type="button" class="vf-pill" data-vf-mode="anime">Anime</button>
-          <button type="button" class="vf-pill" data-vf-mode="ultra">Ultra</button>
+        <span class="vf-panel-title">VelFlow</span>
+        <div class="vf-head-right">
+          <span class="vf-telemetry" id="vf-telemetry">Ready</span>
+          <button type="button" class="vf-power-btn" id="vf-power" title="Toggle VelFlow ON/OFF (Alt+V)">ON</button>
         </div>
       </div>
 
-      <div class="vf-group">
-        <div class="vf-group-label"><span>Target Frame Rate</span></div>
-        <div class="vf-seg vf-seg-5">
-          <button type="button" class="vf-pill" data-vf-fps="0">Auto</button>
-          <button type="button" class="vf-pill" data-vf-fps="60">60</button>
-          <button type="button" class="vf-pill" data-vf-fps="90">90</button>
-          <button type="button" class="vf-pill" data-vf-fps="120">120</button>
-          <button type="button" class="vf-pill" data-vf-fps="144">144</button>
+      <div class="vf-tabs" role="tablist">
+        <button type="button" class="vf-tab" data-vf-tab="flow" role="tab">Optical Flow</button>
+        <button type="button" class="vf-tab" data-vf-tab="filters" role="tab">HDR Filters</button>
+      </div>
+
+      <div class="vf-tab-pane" data-vf-pane="flow">
+        <div class="vf-group">
+          <div class="vf-group-label"><span>Optical Flow Mode</span></div>
+          <div class="vf-seg vf-seg-4">
+            <button type="button" class="vf-pill" data-vf-mode="off">Off</button>
+            <button type="button" class="vf-pill" data-vf-mode="film">Film</button>
+            <button type="button" class="vf-pill" data-vf-mode="anime">Anime</button>
+            <button type="button" class="vf-pill" data-vf-mode="ultra">Ultra</button>
+          </div>
+        </div>
+
+        <div class="vf-group">
+          <div class="vf-group-label"><span>Target Frame Rate</span></div>
+          <div class="vf-seg vf-seg-5">
+            <button type="button" class="vf-pill" data-vf-fps="0">Auto</button>
+            <button type="button" class="vf-pill" data-vf-fps="60">60</button>
+            <button type="button" class="vf-pill" data-vf-fps="90">90</button>
+            <button type="button" class="vf-pill" data-vf-fps="120">120</button>
+            <button type="button" class="vf-pill" data-vf-fps="144">144</button>
+          </div>
+        </div>
+
+        <div class="vf-group">
+          <div class="vf-group-label">
+            <label for="vf-strength">Flow Smoothness</label>
+            <span class="vf-val" id="vf-strength-val">100%</span>
+          </div>
+          <input type="range" id="vf-strength" min="0" max="100" step="1" value="100">
+        </div>
+
+        <div class="vf-toggles">
+          <button type="button" class="vf-toggle" id="vf-catmull">Crisp Motion</button>
+          <button type="button" class="vf-toggle" id="vf-split">Split Compare</button>
         </div>
       </div>
 
-      <div class="vf-group">
-        <div class="vf-group-label">
-          <label for="vf-strength">Flow Smoothness</label>
-          <span class="vf-val" id="vf-strength-val">100%</span>
+      <div class="vf-tab-pane" data-vf-pane="filters">
+        <div class="vf-group">
+          <div class="vf-group-label"><span>Presets</span></div>
+          <div class="vf-seg vf-seg-2">
+            <button type="button" class="vf-pill" data-vf-preset="hdr-glow">HDR Glow</button>
+            <button type="button" class="vf-pill" data-vf-preset="anime-pop">Anime Pop</button>
+            <button type="button" class="vf-pill" data-vf-preset="cinema">Cinema</button>
+            <button type="button" class="vf-pill" data-vf-preset="vivid">Vivid</button>
+          </div>
         </div>
-        <input type="range" id="vf-strength" min="0" max="100" step="1" value="100">
-      </div>
 
-      <div class="vf-toggles">
-        <button type="button" class="vf-toggle" id="vf-catmull">Crisp Motion</button>
-        <button type="button" class="vf-toggle" id="vf-split">Split Compare</button>
+        <div class="vf-sliders">
+          <div class="vf-slider-row">
+            <div class="vf-group-label"><label for="vf-f-hdrLook">HDR Glow</label><span class="vf-val" id="vf-f-hdrLook-val">45%</span></div>
+            <input type="range" id="vf-f-hdrLook" min="0" max="1" step="0.01">
+          </div>
+          <div class="vf-slider-row">
+            <div class="vf-group-label"><label for="vf-f-exposure">Exposure</label><span class="vf-val" id="vf-f-exposure-val">1.03</span></div>
+            <input type="range" id="vf-f-exposure" min="0.6" max="1.5" step="0.01">
+          </div>
+          <div class="vf-slider-row">
+            <div class="vf-group-label"><label for="vf-f-contrast">Contrast</label><span class="vf-val" id="vf-f-contrast-val">1.08</span></div>
+            <input type="range" id="vf-f-contrast" min="0.7" max="1.5" step="0.01">
+          </div>
+          <div class="vf-slider-row">
+            <div class="vf-group-label"><label for="vf-f-saturation">Saturation</label><span class="vf-val" id="vf-f-saturation-val">1.16</span></div>
+            <input type="range" id="vf-f-saturation" min="0.5" max="1.8" step="0.01">
+          </div>
+          <div class="vf-slider-row">
+            <div class="vf-group-label"><label for="vf-f-shadows">Shadow Lift</label><span class="vf-val" id="vf-f-shadows-val">14%</span></div>
+            <input type="range" id="vf-f-shadows" min="0" max="1" step="0.01">
+          </div>
+          <div class="vf-slider-row">
+            <div class="vf-group-label"><label for="vf-f-sharpness">Vel Sharpness</label><span class="vf-val" id="vf-f-sharpness-val">20%</span></div>
+            <input type="range" id="vf-f-sharpness" min="0" max="1" step="0.01">
+          </div>
+        </div>
+
+        <div class="vf-reset-row">
+          <button type="button" class="vf-reset-btn" id="vf-reset-filters">Reset Filters</button>
+        </div>
       </div>
 
       <div class="vf-panel-foot">
-        <kbd>Alt</kbd>+<kbd>F</kbd> Frame Adjust · <kbd>Alt</kbd>+<kbd>V</kbd> Before/After
+        <kbd>Alt</kbd>+<kbd>F</kbd> Panel · <kbd>Alt</kbd>+<kbd>V</kbd> Before/After
       </div>
     `;
 
-    // Prevent clicks/drags inside the panel from toggling YouTube play/pause
-    panel.addEventListener('click', (e) => e.stopPropagation());
-    panel.addEventListener('mousedown', (e) => e.stopPropagation());
-    panel.addEventListener('dblclick', (e) => e.stopPropagation());
+    // Completely isolate the panel from YouTube's player mouse/pointer/touch/wheel listeners
+    isolateEvents(panel, true);
 
+    // Master ON/OFF button
+    panel.querySelector('#vf-power').addEventListener('click', () => {
+      const next = !currentCfg.enabled;
+      savePatch({ enabled: next });
+      showToast(
+        next
+          ? `VelFlow: ${formatPreset(currentCfg.preset)} + ${formatFlowMode(currentCfg.flowMode)} ON`
+          : 'VelFlow: Original (OFF)'
+      );
+    });
+
+    // Tab switcher
+    panel.querySelectorAll('[data-vf-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        activeTab = btn.dataset.vfTab;
+        syncPanel();
+      });
+    });
+
+    // Flow mode pills
     panel.querySelectorAll('[data-vf-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const mode = btn.dataset.vfMode;
         const patch = { flowMode: mode };
         if (mode !== 'off' && !currentCfg.enabled) patch.enabled = true;
+        if (mode === 'anime') patch.vlcMode = 'anime';
         savePatch(patch);
         showToast(mode === 'off' ? 'Optical Flow: OFF' : `Optical Flow: ${formatFlowMode(mode)}`);
       });
     });
 
+    // Target FPS pills
     panel.querySelectorAll('[data-vf-fps]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const fps = Number(btn.dataset.vfFps) || 0;
@@ -309,34 +459,80 @@
       });
     });
 
-    const slider = panel.querySelector('#vf-strength');
-    if (slider) {
-      slider.addEventListener('input', (e) => {
+    // Flow smoothness slider (instant GPU update, debounced storage write)
+    const strengthSlider = panel.querySelector('#vf-strength');
+    if (strengthSlider) {
+      strengthSlider.addEventListener('input', (e) => {
         const pct = Number(e.target.value);
-        savePatch({ flowStrength: Math.max(0, Math.min(1, pct / 100)) });
+        const valEl = panel.querySelector('#vf-strength-val');
+        if (valEl) valEl.textContent = `${pct}%`;
+        savePatch({ flowStrength: Math.max(0, Math.min(1, pct / 100)) }, { debounceStorage: true });
       });
+      strengthSlider.addEventListener('change', flushStorage);
     }
 
-    const crispBtn = panel.querySelector('#vf-catmull');
-    if (crispBtn) {
-      crispBtn.addEventListener('click', () => {
-        const next = currentCfg.catmullRom === false;
-        savePatch({ catmullRom: next });
-        showToast(next ? 'Crisp Motion (Catmull-Rom): ON' : 'Crisp Motion: Bilinear');
+    // Crisp Motion & Split Compare toggles
+    panel.querySelector('#vf-catmull').addEventListener('click', () => {
+      const next = currentCfg.catmullRom === false;
+      savePatch({ catmullRom: next });
+      showToast(next ? 'Crisp Motion (Catmull-Rom): ON' : 'Crisp Motion: Bilinear');
+    });
+
+    panel.querySelector('#vf-split').addEventListener('click', () => {
+      const next = !currentCfg.compareSplit;
+      savePatch({ compareSplit: next });
+      showToast(next ? 'Split Compare: Left=Original | Right=VelFlow' : 'Split Compare: OFF');
+    });
+
+    // Preset buttons (in Filters tab)
+    panel.querySelectorAll('[data-vf-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const p = btn.dataset.vfPreset;
+        const vals = PRESETS[p];
+        if (!vals) return;
+        savePatch({
+          enabled: true,
+          preset: p,
+          ...vals,
+          flowMode: p === 'anime-pop' ? 'anime' : currentCfg.flowMode,
+          vlcMode: p === 'anime-pop' ? 'anime' : currentCfg.vlcMode
+        });
+        showToast(`Preset: ${formatPreset(p)}`);
       });
+    });
+
+    // Filter sliders (instant live update, debounced storage write)
+    for (const key of FILTER_SLIDERS) {
+      const inp = panel.querySelector(`#vf-f-${key}`);
+      if (!inp) continue;
+      inp.addEventListener('input', (e) => {
+        const num = parseFloat(e.target.value);
+        const valEl = panel.querySelector(`#vf-f-${key}-val`);
+        if (valEl) valEl.textContent = formatSliderVal(key, num);
+        savePatch({ enabled: true, preset: 'custom', [key]: num }, { debounceStorage: true });
+      });
+      inp.addEventListener('change', flushStorage);
     }
 
-    const splitBtn = panel.querySelector('#vf-split');
-    if (splitBtn) {
-      splitBtn.addEventListener('click', () => {
-        const next = !currentCfg.compareSplit;
-        savePatch({ compareSplit: next });
-        showToast(next ? 'Split Compare: Left=Original | Right=VelFlow' : 'Split Compare: OFF');
-      });
-    }
+    // Reset Filters button
+    panel.querySelector('#vf-reset-filters').addEventListener('click', () => {
+      savePatch({ enabled: true, preset: 'hdr-glow', ...PRESETS['hdr-glow'] });
+      showToast('Filters reset to HDR Glow');
+    });
 
     player.appendChild(panel);
     syncPanel();
+  }
+
+  function openPanel(tab) {
+    ensureFramePanel();
+    if (tab && panelOpen && activeTab === tab) {
+      panelOpen = false;
+    } else {
+      if (tab) activeTab = tab;
+      panelOpen = true;
+    }
+    syncButtons();
   }
 
   function toggleFramePanel(force) {
@@ -366,6 +562,7 @@
       btn.type = 'button';
       btn.className = 'ytp-button velflow-ytp-btn';
       btn.innerHTML = VEL_SVG;
+      isolateEvents(btn, false);
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
         const next = !currentCfg.enabled;
@@ -376,6 +573,12 @@
             : 'VelFlow: Original (OFF)'
         );
       });
+      // Right-click Vel icon opens panel directly on HDR Filters tab
+      btn.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openPanel('filters');
+      });
       controls.insertBefore(btn, controls.firstChild);
     }
 
@@ -385,6 +588,7 @@
       fpsBtn.type = 'button';
       fpsBtn.className = 'ytp-button velflow-ytp-btn velflow-fps-btn';
       fpsBtn.innerHTML = '<span class="velflow-fps-pill">AUTO</span>';
+      isolateEvents(fpsBtn, false);
       fpsBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         toggleFramePanel();
@@ -405,13 +609,12 @@
       vlcBtn.className = 'ytp-button velflow-ytp-btn velflow-vlc-btn';
       vlcBtn.setAttribute('title', 'Open in VLC with VelFlow Smooth Motion (60–120 fps)');
       vlcBtn.innerHTML = VLC_SVG;
+      isolateEvents(vlcBtn, false);
       vlcBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         launchInVlc();
       });
-      const fpsBtn = document.getElementById('velflow-fps-btn');
-      const toggleBtn = document.getElementById('velflow-toggle-btn');
-      const anchor = fpsBtn || toggleBtn;
+      const anchor = document.getElementById('velflow-fps-btn') || document.getElementById('velflow-toggle-btn');
       controls.insertBefore(vlcBtn, anchor ? anchor.nextSibling : controls.firstChild);
     }
 
@@ -436,16 +639,18 @@
     syncButtons();
   }
 
-  // Close floating panel when clicking outside or pressing Escape
-  document.addEventListener('click', (e) => {
+  // Close panel reliably when pressing outside it (pointerdown avoids fighting button click events)
+  document.addEventListener('pointerdown', (e) => {
     if (!panelOpen) return;
     const panel = document.getElementById('velflow-frame-panel');
     const fpsBtn = document.getElementById('velflow-fps-btn');
-    if (panel && panel.contains(e.target)) return;
-    if (fpsBtn && fpsBtn.contains(e.target)) return;
+    const toggleBtn = document.getElementById('velflow-toggle-btn');
+    const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+    const inside = (el) => el && (el.contains(e.target) || path.includes(el));
+    if (inside(panel) || inside(fpsBtn) || inside(toggleBtn)) return;
     panelOpen = false;
     syncButtons();
-  });
+  }, true);
 
   // Load initial settings
   api.storage.local.get(Object.keys(DEFAULTS), (stored) => {
@@ -454,16 +659,20 @@
     applyAll();
   });
 
-  // Live updates from popup or other tabs
+  // Live updates from popup or other tabs (skip redundant self-echoes!)
   api.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
+    let changed = false;
     for (const [k, { newValue }] of Object.entries(changes)) {
-      currentCfg[k] = newValue;
+      if (currentCfg[k] !== newValue) {
+        currentCfg[k] = newValue;
+        changed = true;
+      }
     }
-    applyAll();
+    if (changed) applyAll();
   });
 
-  // Messages from popup (Open in VLC, live telemetry stats)
+  // Messages from popup (Open in VLC, live telemetry stats, open panel)
   api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg) return;
     if (msg.type === 'VELFLOW_LAUNCH_VLC') {
@@ -477,7 +686,7 @@
     }
   });
 
-  // Hotkeys: Alt+V (Before/After), Alt+F (Frame Adjustment panel), Escape (close panel)
+  // Hotkeys: Alt+V (Before/After), Alt+F (Flow & Filters panel), Escape (close panel)
   document.addEventListener('keydown', (e) => {
     const tag = (e.target && e.target.tagName) || '';
     if (tag === 'INPUT' || tag === 'TEXTAREA' || (e.target && e.target.isContentEditable)) return;
@@ -511,7 +720,12 @@
     }, 250);
   });
 
+  // Throttled observer keeps YouTube main thread super responsive (zero click lag!)
   const observer = new MutationObserver(() => {
+    const now = performance.now();
+    if (now - lastObsCheck < 180) return;
+    lastObsCheck = now;
+
     if (
       (!document.getElementById('velflow-toggle-btn') || !document.getElementById('velflow-fps-btn')) &&
       document.querySelector('.ytp-right-controls')
