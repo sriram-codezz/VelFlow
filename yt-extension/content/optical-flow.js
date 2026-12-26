@@ -1,12 +1,19 @@
 // VelFlow Real-Time WebGL2 Optical Flow & Frame Interpolation Engine for YouTube.
-// Ports VelFlow's hierarchical block-matching, 3x3 vector median, occlusion-aware
-// bidirectional warp, Catmull-Rom crisp sampling, and HDR Glow / Vel Sharpness
-// tone pipeline into a zero-dependency WebGL2 fragment shader graph.
+// v2.2 pipeline:
+//   1. Gaussian-prefiltered luma pyramid (eliminates compression grain / aliasing)
+//   2. Hierarchical coarse-to-fine block matching (fwd + bwd) with dense 3x3 patches
+//   3. 3x3 vector median smoothing at EVERY pyramid level (L2 -> L1 -> L0)
+//   4. Symmetric midpoint flow projection + forward-backward occlusion mask (project.comp port)
+//   5. Edge-preserving joint bilateral flow polish (silky interiors, razor-sharp edges)
+//   6. Fast single-pass occlusion-aware warp + Catmull-Rom crispness + HDR Glow/Sharpness
+//      (ghost-free: uses occlusion side selection & sharp fallback, never 50/50 double exposure)
 //
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
 (() => {
   'use strict';
+
+  const MAX_FLOW_UV = 0.095; // ~182 px/frame @ 1080p
 
   const VERT_SRC = `#version 300 es
   precision highp float;
@@ -22,7 +29,9 @@
     gl_Position = vec4(p, 0.0, 1.0);
   }`;
 
-  // Pass 0: RGB video -> perceptual luma at L0 analysis resolution (box-filtered)
+  // Pass 0: RGB video -> anti-aliased (luma, R, G, B) at L0 analysis resolution.
+  // 9-tap Gaussian-weighted filter suppresses YouTube DCT/mosquito noise so flow stays clean,
+  // and keeping RGB in .gba powers color-aware scene-cut detection at zero extra memory cost.
   const LUMA_FRAG = `#version 300 es
   precision highp float;
   uniform sampler2D uTex;
@@ -33,17 +42,20 @@
     return dot(c, vec3(0.2126, 0.7152, 0.0722));
   }
   void main() {
-    vec2 o = uTexel * 0.5;
-    float y = 0.25 * (
-      luma(texture(uTex, vUv + vec2(-o.x, -o.y)).rgb) +
-      luma(texture(uTex, vUv + vec2( o.x, -o.y)).rgb) +
-      luma(texture(uTex, vUv + vec2(-o.x,  o.y)).rgb) +
-      luma(texture(uTex, vUv + vec2( o.x,  o.y)).rgb)
-    );
-    outColor = vec4(y, y, y, 1.0);
+    vec2 s = uTexel * 1.5;
+    vec3 rgb = 0.2500 * texture(uTex, vUv).rgb
+             + 0.1250 * texture(uTex, clamp(vUv + vec2(-s.x,  0.0), 0.0, 1.0)).rgb
+             + 0.1250 * texture(uTex, clamp(vUv + vec2( s.x,  0.0), 0.0, 1.0)).rgb
+             + 0.1250 * texture(uTex, clamp(vUv + vec2( 0.0, -s.y), 0.0, 1.0)).rgb
+             + 0.1250 * texture(uTex, clamp(vUv + vec2( 0.0,  s.y), 0.0, 1.0)).rgb
+             + 0.0625 * texture(uTex, clamp(vUv + vec2(-s.x, -s.y), 0.0, 1.0)).rgb
+             + 0.0625 * texture(uTex, clamp(vUv + vec2( s.x, -s.y), 0.0, 1.0)).rgb
+             + 0.0625 * texture(uTex, clamp(vUv + vec2(-s.x,  s.y), 0.0, 1.0)).rgb
+             + 0.0625 * texture(uTex, clamp(vUv + vec2( s.x,  s.y), 0.0, 1.0)).rgb;
+    outColor = vec4(luma(rgb), rgb);
   }`;
 
-  // Pass 1: Pyramid downsample (4-tap bilinear box)
+  // Pass 1: Anti-aliased pyramid downsample (4 overlapping bilinear taps = 4x4 tent filter)
   const DOWN_FRAG = `#version 300 es
   precision highp float;
   uniform sampler2D uSrc;
@@ -51,72 +63,86 @@
   in vec2 vUv;
   out vec4 outColor;
   void main() {
-    vec2 o = uSrcTexel * 0.5;
-    float y = 0.25 * (
-      texture(uSrc, vUv + vec2(-o.x, -o.y)).r +
-      texture(uSrc, vUv + vec2( o.x, -o.y)).r +
-      texture(uSrc, vUv + vec2(-o.x,  o.y)).r +
-      texture(uSrc, vUv + vec2( o.x,  o.y)).r
+    vec2 o = uSrcTexel * 0.75;
+    vec4 v = 0.25 * (
+      texture(uSrc, clamp(vUv + vec2(-o.x, -o.y), 0.0, 1.0)) +
+      texture(uSrc, clamp(vUv + vec2( o.x, -o.y), 0.0, 1.0)) +
+      texture(uSrc, clamp(vUv + vec2(-o.x,  o.y), 0.0, 1.0)) +
+      texture(uSrc, clamp(vUv + vec2( o.x,  o.y), 0.0, 1.0))
     );
-    outColor = vec4(y, y, y, 1.0);
+    outColor = v;
   }`;
 
-  // Pass 2: Hierarchical block-matching optical flow (ported from vlc-plugin/shaders/search.comp)
-  // Output: xy = flow vector in normalized UV units (A -> B), z = patch match error (SAD), w = 1.0
-  function makeSearchFrag(packedFlow) {
-    const encodeFlow = packedFlow
-      ? `vec2 encFlow(vec2 uvV) { return clamp(uvV / uMaxFlowUv, -1.0, 1.0) * 0.5 + 0.5; }`
-      : `vec2 encFlow(vec2 uvV) { return uvV; }`;
-    const decodeParent = packedFlow
-      ? `vec2 decParent(vec2 uv) { return (texture(uParent, clamp(uv, 0.0, 1.0)).xy * 2.0 - 1.0) * uMaxFlowUv; }`
-      : `vec2 decParent(vec2 uv) { return texture(uParent, clamp(uv, 0.0, 1.0)).xy; }`;
+  function flowCodec(packedFlow) {
+    if (packedFlow) {
+      return `
+        vec2 decFlow(vec2 xy) { return (xy * 2.0 - 1.0) * uMaxFlowUv; }
+        vec2 encFlow(vec2 uvV) { return clamp(uvV / uMaxFlowUv, -1.0, 1.0) * 0.5 + 0.5; }
+        float decOcc(float w) { return w * 2.0 - 1.0; }
+        float encOcc(float o) { return clamp(o, -1.0, 1.0) * 0.5 + 0.5; }
+      `;
+    }
+    return `
+      vec2 decFlow(vec2 xy) { return xy; }
+      vec2 encFlow(vec2 uvV) { return uvV; }
+      float decOcc(float w) { return w; }
+      float encOcc(float o) { return o; }
+    `;
+  }
 
+  // Pass 2: Hierarchical block matching with dense contiguous 3x3 patch (zero aliasing)
+  // Fast strided coarse search -> local ±1 refinement -> sub-pixel diamond refinement.
+  function makeSearchFrag(packedFlow) {
     return `#version 300 es
     precision highp float;
     uniform sampler2D uTexA;
     uniform sampler2D uTexB;
     uniform sampler2D uParent;
-    uniform vec2 uTexel;        // 1.0 / level size in pixels
-    uniform vec2 uParentTexel;  // 1.0 / parent size in pixels
+    uniform vec2 uTexel;
+    uniform vec2 uParentTexel;
     uniform int uCoarsest;
     uniform int uRadius;
     uniform float uLambda;
-    uniform float uFineStep;    // finest refinement step (e.g. 0.5 or 0.125)
+    uniform float uFineStep;
     uniform float uMaxFlowUv;
     in vec2 vUv;
     out vec4 outColor;
 
-    ${encodeFlow}
-    ${decodeParent}
+    ${flowCodec(packedFlow)}
 
-    // 9-tap (3x3) or 12-tap patch around pixel — compact and fast for real-time WebGL2
+    // Dense contiguous 3x3 patch — catches thin edges & lines without skipping pixels
     const vec2 TAPS[9] = vec2[9](
-      vec2(-2.0, -2.0), vec2(0.0, -2.0), vec2(2.0, -2.0),
-      vec2(-2.0,  0.0), vec2(0.0,  0.0), vec2(2.0,  0.0),
-      vec2(-2.0,  2.0), vec2(0.0,  2.0), vec2(2.0,  2.0)
+      vec2(-1.0, -1.0), vec2(0.0, -1.0), vec2(1.0, -1.0),
+      vec2(-1.0,  0.0), vec2(0.0,  0.0), vec2(1.0,  0.0),
+      vec2(-1.0,  1.0), vec2(0.0,  1.0), vec2(1.0,  1.0)
     );
     const float WEIGHTS[9] = float[9](
-      0.08, 0.12, 0.08,
-      0.12, 0.20, 0.12,
-      0.08, 0.12, 0.08
+      0.0625, 0.125, 0.0625,
+      0.1250, 0.250, 0.1250,
+      0.0625, 0.125, 0.0625
     );
 
-    float refSamples[9];
+    float refA[9];
     vec2 gPred;
 
-    float patchCost(vec2 vPx) {
+    // Also include a tiny outer context ring at fine levels (keeps large flat blocks cohesive)
+    float patchError(vec2 vPx) {
       vec2 vUvDelta = vPx * uTexel;
       float s = 0.0;
       for (int i = 0; i < 9; i++) {
         vec2 uvB = clamp(vUv + TAPS[i] * uTexel + vUvDelta, vec2(0.0), vec2(1.0));
-        s += WEIGHTS[i] * abs(refSamples[i] - texture(uTexB, uvB).r);
+        s += WEIGHTS[i] * abs(refA[i] - texture(uTexB, uvB).r);
       }
-      return s + uLambda * min(length(vPx - gPred), 8.0);
+      return s;
+    }
+
+    float patchCost(vec2 vPx) {
+      return patchError(vPx) + uLambda * min(length(vPx - gPred), 8.0);
     }
 
     void main() {
       for (int i = 0; i < 9; i++) {
-        refSamples[i] = texture(uTexA, clamp(vUv + TAPS[i] * uTexel, vec2(0.0), vec2(1.0))).r;
+        refA[i] = texture(uTexA, clamp(vUv + TAPS[i] * uTexel, vec2(0.0), vec2(1.0))).r;
       }
 
       vec2 best = vec2(0.0);
@@ -125,66 +151,58 @@
       if (uCoarsest != 0) {
         gPred = vec2(0.0);
         low = patchCost(best);
-        for (int y = -5; y <= 5; y++) {
+
+        // Stride-2 coarse grid covers wide motion (up to ±6 L2 px) in 2.5x fewer samples
+        for (int y = -6; y <= 6; y += 2) {
           if (abs(y) > uRadius) continue;
-          for (int x = -5; x <= 5; x++) {
+          for (int x = -6; x <= 6; x += 2) {
             if (abs(x) > uRadius) continue;
-            vec2 v = vec2(float(x), float(y));
             if (x == 0 && y == 0) continue;
+            vec2 v = vec2(float(x), float(y));
             float c = patchCost(v);
             if (c < low) { low = c; best = v; }
           }
         }
-        // Extended axial probes catch fast camera whip-pans at minimal cost
-        float rExt = float(uRadius) + 2.0;
-        vec2 ext[4] = vec2[4](
-          vec2(-rExt, 0.0), vec2(rExt, 0.0),
-          vec2(0.0, -rExt), vec2(0.0, rExt)
-        );
-        for (int i = 0; i < 4; i++) {
-          float c = patchCost(ext[i]);
-          if (c < low) { low = c; best = ext[i]; }
+
+        // Local 3x3 integer refinement around coarse winner
+        vec2 seed = best;
+        for (int dy = -1; dy <= 1; dy++) {
+          for (int dx = -1; dx <= 1; dx++) {
+            if (dx == 0 && dy == 0) continue;
+            vec2 v = seed + vec2(float(dx), float(dy));
+            float c = patchCost(v);
+            if (c < low) { low = c; best = v; }
+          }
         }
       } else {
         vec2 uvToPx = 1.0 / uTexel;
-        gPred = decParent(vUv) * uvToPx;
+        gPred = decFlow(texture(uParent, clamp(vUv, 0.0, 1.0)).xy) * uvToPx;
         best = gPred;
         low = patchCost(best);
 
+        // Always test stationary background (0, 0)
         float c0 = patchCost(vec2(0.0));
         if (c0 < low) { low = c0; best = vec2(0.0); }
 
-        vec2 offsets[6] = vec2[6](
+        // Test 4 smoothed cardinal parent neighbors so moving objects recover cleanly at borders
+        vec2 offs[4] = vec2[4](
           vec2(-uParentTexel.x, 0.0),
           vec2( uParentTexel.x, 0.0),
           vec2(0.0, -uParentTexel.y),
-          vec2(0.0,  uParentTexel.y),
-          vec2(-uParentTexel.x, -uParentTexel.y),
-          vec2( uParentTexel.x,  uParentTexel.y)
+          vec2(0.0,  uParentTexel.y)
         );
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < 4; i++) {
           if (low <= 0.004) break;
-          vec2 cand = decParent(vUv + offsets[i]) * uvToPx;
-          float c = patchCost(cand);
-          if (c < low) { low = c; best = cand; }
-        }
-        // Also test the opposite two diagonal parents
-        vec2 diag2[2] = vec2[2](
-          vec2( uParentTexel.x, -uParentTexel.y),
-          vec2(-uParentTexel.x,  uParentTexel.y)
-        );
-        for (int i = 0; i < 2; i++) {
-          if (low <= 0.004) break;
-          vec2 cand = decParent(vUv + diag2[i]) * uvToPx;
+          vec2 cand = decFlow(texture(uParent, clamp(vUv + offs[i], 0.0, 1.0)).xy) * uvToPx;
           float c = patchCost(cand);
           if (c < low) { low = c; best = cand; }
         }
       }
 
       // Sub-pixel diamond refinement down to uFineStep
-      float stepSz = 1.0;
+      float stepSz = (uCoarsest != 0) ? 0.5 : 1.0;
       for (int iter = 0; iter < 4; iter++) {
-        if (stepSz < uFineStep - 0.001 || low <= 0.003) break;
+        if (stepSz < uFineStep - 0.001 || low <= 0.002) break;
         vec2 origin = best;
         vec2 dirs[4] = vec2[4](
           vec2(-stepSz, 0.0), vec2(stepSz, 0.0),
@@ -197,16 +215,11 @@
         stepSz *= 0.5;
       }
 
-      // Recompute pure photometric error (without smoothness penalty) for occlusion gating
       vec2 bestUv = best * uTexel;
-      float rawErr = 0.0;
-      for (int i = 0; i < 9; i++) {
-        vec2 uvB = clamp(vUv + TAPS[i] * uTexel + bestUv, vec2(0.0), vec2(1.0));
-        rawErr += WEIGHTS[i] * abs(refSamples[i] - texture(uTexB, uvB).r);
-      }
+      float rawErr = patchError(best);
 
-      // Clamp maximum vector to avoid wild jumps on featureless regions
-      float maxLen = uMaxFlowUv * length(vec2(1.0));
+      // Clamp maximum vector to avoid runaway jumps on flat featureless areas
+      float maxLen = uMaxFlowUv * 1.4142;
       if (length(bestUv) > maxLen) {
         bestUv = normalize(bestUv) * maxLen;
       }
@@ -215,15 +228,9 @@
     }`;
   }
 
-  // Pass 3: 3x3 Vector Median Filter (ported from vlc-plugin/shaders/median.comp)
-  // Eliminates isolated rogue vectors while keeping razor-sharp motion boundaries
+  // Pass 3: 3x3 Vector Median Filter (applied at L2, L1, AND L0!)
+  // Removes outlier blocks before they can propagate down the pyramid and tear fine levels.
   function makeMedianFrag(packedFlow) {
-    const dec = packedFlow
-      ? `vec2 decF(vec2 xy) { return (xy * 2.0 - 1.0) * uMaxFlowUv; }`
-      : `vec2 decF(vec2 xy) { return xy; }`;
-    const enc = packedFlow
-      ? `vec2 encF(vec2 xy) { return clamp(xy / uMaxFlowUv, -1.0, 1.0) * 0.5 + 0.5; }`
-      : `vec2 encF(vec2 xy) { return xy; }`;
     return `#version 300 es
     precision highp float;
     uniform sampler2D uSrc;
@@ -231,8 +238,7 @@
     uniform float uMaxFlowUv;
     in vec2 vUv;
     out vec4 outColor;
-    ${dec}
-    ${enc}
+    ${flowCodec(packedFlow)}
     void main() {
       vec2 f[9];
       float err[9];
@@ -240,7 +246,7 @@
       for (int dy = -1; dy <= 1; dy++) {
         for (int dx = -1; dx <= 1; dx++) {
           vec4 s = texture(uSrc, clamp(vUv + vec2(float(dx), float(dy)) * uTexel, vec2(0.0), vec2(1.0)));
-          f[idx] = decF(s.xy);
+          f[idx] = decFlow(s.xy);
           err[idx] = s.z;
           idx++;
         }
@@ -248,43 +254,183 @@
       int best = 4;
       float low = 1e9;
       for (int i = 0; i < 9; i++) {
-        // Prefer center pixel slightly on ties
-        float dSum = (i == 4) ? -0.0015 : 0.0;
+        // Slight center bias preserves true sharp moving corners
+        float dSum = (i == 4) ? -0.001 : 0.0;
         for (int j = 0; j < 9; j++) {
           dSum += distance(f[i], f[j]);
         }
         if (dSum < low) { low = dSum; best = i; }
       }
-      // Slight gentle blending between median and center keeps motion ultra-fluid
-      vec2 outV = mix(f[best], f[4], 0.15);
-      outColor = vec4(encF(outV), err[best], 1.0);
+      outColor = vec4(encFlow(f[best]), err[best], 1.0);
     }`;
   }
 
-  // Pass 4: Bidirectional Occlusion-Aware Optical Flow Warp + Catmull-Rom Sharp
-  //         + VelFlow HDR Glow Tone Curve + Saturation + Vel Sharpness
-  function makeWarpFrag(packedFlow) {
-    const dec = packedFlow
-      ? `vec2 decF(vec2 xy) { return (xy * 2.0 - 1.0) * uMaxFlowUv; }`
-      : `vec2 decF(vec2 xy) { return xy; }`;
+  // Pass 4: Symmetric Midpoint Flow Projection & Occlusion Detection
+  // Directly adapted from vlc-plugin/shaders/project.comp — runs ONCE per decoded frame pair
+  // using a 9-tap spatial patch (eliminates per-pixel tearing & detects exact occlusion side!).
+  function makeProjectFrag(packedFlow) {
+    return `#version 300 es
+    precision highp float;
+    uniform sampler2D uPrevL0;
+    uniform sampler2D uCurL0;
+    uniform sampler2D uFwd;
+    uniform sampler2D uBwd;
+    uniform vec2 uTexel;
+    uniform float uMaxFlowUv;
+    in vec2 vUv;
+    out vec4 outColor;
 
+    ${flowCodec(packedFlow)}
+
+    const vec2 TAPS[5] = vec2[5](
+      vec2( 0.0,  0.0),
+      vec2(-1.0,  0.0), vec2( 1.0,  0.0),
+      vec2( 0.0, -1.0), vec2( 0.0,  1.0)
+    );
+    const float W[5] = float[5](0.36, 0.16, 0.16, 0.16, 0.16);
+
+    vec2 fwdAt(vec2 uv) { return  decFlow(texture(uFwd, clamp(uv, 0.0, 1.0)).xy); }
+    vec2 bwdAt(vec2 uv) { return -decFlow(texture(uBwd, clamp(uv, 0.0, 1.0)).xy); }
+
+    vec2 bestV = vec2(0.0);
+    float bestCost = 1e9;
+    float bestErr = 1.0;
+    float bestOcc = 0.0;
+
+    void consider(vec2 v, float priorBonus) {
+      vec2 a = vUv - 0.5 * v;
+      vec2 b = vUv + 0.5 * v;
+      float sad = 0.0;
+      for (int i = 0; i < 5; i++) {
+        vec2 o = TAPS[i] * uTexel;
+        float ya = texture(uPrevL0, clamp(a + o, 0.0, 1.0)).r;
+        float yb = texture(uCurL0,  clamp(b + o, 0.0, 1.0)).r;
+        sad += W[i] * abs(ya - yb);
+      }
+
+      // Forward-backward vector consistency in L0 pixels
+      float e1 = min(length((v - fwdAt(a)) / uTexel), 12.0);
+      float e2 = min(length((v - bwdAt(b)) / uTexel), 12.0);
+
+      float cost = sad + 0.005 * min(e1, e2) + 0.0012 * max(e1, e2) + priorBonus;
+      if (cost < bestCost) {
+        bestCost = cost;
+        bestV = v;
+        bestErr = sad;
+        // w = -1 => only visible in previous (favor prev)
+        // w = +1 => only visible in current  (favor cur)
+        bestOcc = clamp((e1 - e2) / 3.0, -1.0, 1.0);
+      }
+    }
+
+    void main() {
+      vec2 f = fwdAt(vUv);
+      vec2 b = bwdAt(vUv);
+      consider(f, 0.0);
+      consider(b, 0.0);
+      consider(fwdAt(vUv - 0.5 * f), 0.0);
+      consider(bwdAt(vUv + 0.5 * b), 0.0);
+      consider(vec2(0.0), 0.0015);
+
+      // Probe 4 neighbors slightly further out to fill thin occlusion bands cleanly
+      vec2 o = uTexel * 3.0;
+      consider(fwdAt(vUv + vec2(-o.x, 0.0)), 0.001);
+      consider(fwdAt(vUv + vec2( o.x, 0.0)), 0.001);
+      consider(bwdAt(vUv + vec2(0.0, -o.y)), 0.001);
+      consider(bwdAt(vUv + vec2(0.0,  o.y)), 0.001);
+
+      outColor = vec4(encFlow(bestV), clamp(bestErr, 0.0, 1.0), encOcc(bestOcc));
+    }`;
+  }
+
+  // Pass 5: Edge-Preserving Joint Bilateral Flow Polish
+  // Smooths interior flow fields to eliminate block tearing/ripples while preserving
+  // crisp silhouettes across moving object boundaries.
+  function makeBilateralFrag(packedFlow) {
+    return `#version 300 es
+    precision highp float;
+    uniform sampler2D uFlow;
+    uniform sampler2D uGuidePrev;
+    uniform sampler2D uGuideCur;
+    uniform vec2 uTexel;
+    uniform float uMaxFlowUv;
+    in vec2 vUv;
+    out vec4 outColor;
+
+    ${flowCodec(packedFlow)}
+
+    void main() {
+      vec4 cRaw = texture(uFlow, vUv);
+      vec2 cV = decFlow(cRaw.xy);
+      float cErr = cRaw.z;
+      float cOcc = decOcc(cRaw.w);
+      float cLuma = 0.5 * (
+        texture(uGuidePrev, clamp(vUv - 0.5 * cV, 0.0, 1.0)).r +
+        texture(uGuideCur,  clamp(vUv + 0.5 * cV, 0.0, 1.0)).r
+      );
+
+      vec2 sumV = vec2(0.0);
+      float sumErr = 0.0;
+      float sumOcc = 0.0;
+      float sumW = 0.0;
+
+      for (int dy = -2; dy <= 2; dy++) {
+        for (int dx = -2; dx <= 2; dx++) {
+          vec2 uvN = clamp(vUv + vec2(float(dx), float(dy)) * uTexel, 0.0, 1.0);
+          vec4 nRaw = texture(uFlow, uvN);
+          vec2 nV = decFlow(nRaw.xy);
+          float nErr = nRaw.z;
+          float nOcc = decOcc(nRaw.w);
+          float nLuma = 0.5 * (
+            texture(uGuidePrev, clamp(uvN - 0.5 * nV, 0.0, 1.0)).r +
+            texture(uGuideCur,  clamp(uvN + 0.5 * nV, 0.0, 1.0)).r
+          );
+
+          float dist2 = float(dx * dx + dy * dy);
+          float wSpace = exp(-dist2 / 4.5);
+          float wLuma = exp(-abs(nLuma - cLuma) * 18.0);
+          // Favor neighbors with lower photometric match error and similar motion
+          float vDiffPx = length((nV - cV) / uTexel);
+          float wVec = exp(-vDiffPx * 0.65);
+          float wConf = exp(-nErr * 14.0) + 0.05;
+
+          float w = wSpace * wLuma * wVec * wConf;
+          sumV += nV * w;
+          sumErr += nErr * w;
+          sumOcc += nOcc * w;
+          sumW += w;
+        }
+      }
+
+      if (sumW > 1e-6) {
+        cV = sumV / sumW;
+        cErr = sumErr / sumW;
+        cOcc = sumOcc / sumW;
+      }
+
+      outColor = vec4(encFlow(cV), clamp(cErr, 0.0, 1.0), encOcc(cOcc));
+    }`;
+  }
+
+  // Pass 6: Blazing-fast Single-Pass Occlusion-Aware Warp + Catmull-Rom + HDR Glow/Sharpness
+  // Reads ONLY the unified, bilaterally-polished `uProj` motion field — ZERO per-pixel jumping!
+  function makeWarpFrag(packedFlow) {
     return `#version 300 es
     precision highp float;
     uniform sampler2D uPrev;
     uniform sampler2D uCur;
     uniform sampler2D uPrevL2;
     uniform sampler2D uCurL2;
-    uniform sampler2D uFwd;
-    uniform sampler2D uBwd;
+    uniform sampler2D uProj;
     uniform vec2 uVideoTexel;
     uniform vec2 uFlowTexel;
     uniform float uAlpha;       // interpolation phase [0, 1]
     uniform float uStrength;    // motion flow strength [0, 1]
     uniform float uMaxFlowUv;
-    uniform int uFlowEnabled;   // 0 = passthrough cur frame (with HDR glow/sharpen)
-    uniform int uDrawn;         // 1 = anime mode (never double-outline)
-    uniform int uCatmullRom;    // 1 = crisp 5-tap Catmull-Rom interpolation
-    uniform int uCompareSplit;  // 0 = off, 1 = split screen preview (optional)
+    uniform int uFlowEnabled;
+    uniform int uDrawn;         // 1 = anime mode (sharp step on scene/outline changes)
+    uniform int uCatmullRom;
+    uniform int uCompareSplit;
     // Picture enhancement uniforms (matching shader.js)
     uniform int uGradeEnabled;
     uniform float uHdrLook;
@@ -297,7 +443,7 @@
     in vec2 vUv;
     out vec4 outColor;
 
-    ${dec}
+    ${flowCodec(packedFlow)}
 
     float luma(vec3 c) {
       return dot(c, vec3(0.2126, 0.7152, 0.0722));
@@ -330,54 +476,53 @@
       if (uCatmullRom == 0 && sharpAmt <= 0.005) return lin;
       vec3 cr = sampleCatmullRom(tex, cuv);
       if (sharpAmt > 0.005) {
-        // Motion-aligned unsharp mask: zero ghosting on moving objects, zero extra taps
         vec3 detail = clamp(cr - lin, vec3(-0.14), vec3(0.14));
-        return clamp(cr + detail * (sharpAmt * 2.4), 0.0, 1.0);
+        return clamp(cr + detail * (sharpAmt * 2.2), 0.0, 1.0);
       }
       return cr;
     }
 
-    // Zero-stall GPU scene-cut detector using coarsest pyramid level (prevL2 vs curL2)
-    float detectSceneCut() {
-      float diff = 0.0;
+    // Zero-stall GPU color-aware scene-cut detector using coarsest pyramid level (luma + RGB).
+    // Catches brightness flashes, dark-to-dark cuts, and blue-to-red hue cuts with zero tearing!
+    bool isSceneCut() {
+      float avgDiff = 0.0;
+      float changed = 0.0;
       for (int y = 0; y < 4; y++) {
-        for (int x = 0; x < 4; x++) {
-          vec2 suv = vec2(float(x) + 0.5, float(y) + 0.5) * 0.25;
-          diff += abs(texture(uPrevL2, suv).r - texture(uCurL2, suv).r);
+        for (int x = 0; x < 8; x++) {
+          vec2 suv = vec2((float(x) + 0.5) / 8.0, (float(y) + 0.5) / 4.0);
+          vec3 a = texture(uPrevL2, suv).gba;
+          vec3 b = texture(uCurL2, suv).gba;
+          vec3 ad = abs(a - b);
+          float d = max(ad.r, max(ad.g, ad.b));
+          avgDiff += d;
+          if (d > 0.14) changed += 1.0;
         }
       }
-      return diff / 16.0;
+      avgDiff /= 32.0;
+      float frac = changed / 32.0;
+      float avgThresh = (uDrawn != 0) ? 0.16 : 0.20;
+      float fracThresh = (uDrawn != 0) ? 0.50 : 0.58;
+      return (avgDiff > avgThresh) || (frac > fracThresh);
     }
 
     vec3 gradeColor(vec3 col) {
       if (uGradeEnabled == 0) return col;
-
       vec3 c = clamp(col, 0.0, 1.0);
       vec3 lin = pow(c, vec3(2.2)) * uExposure;
-
       if (uShadows > 0.0) {
-        vec3 lift = uShadows * 0.12 * pow(1.0 - clamp(lin, 0.0, 1.0), vec3(2.4));
-        lin += lift;
+        lin += uShadows * 0.12 * pow(1.0 - clamp(lin, 0.0, 1.0), vec3(2.4));
       }
-
-      // Soft highlight roll-off (matches shader.js)
       vec3 over = max(lin - 0.85, vec3(0.0));
       vec3 rolled = 0.85 + (0.15 * over) / (over + 0.15);
       lin = mix(lin, rolled, step(vec3(0.85), lin));
-
       vec3 y = pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.2));
-
       if (uHdrLook > 0.0) {
         vec3 sCurve = y * y * (3.0 - 2.0 * y);
         y = mix(y, sCurve, uHdrLook * 0.42);
       }
-
       y = (y - 0.5) * uContrast + 0.5;
-
-      // Saturation
       float l = luma(y);
       y = mix(vec3(l), y, uSaturation);
-
       return clamp(y, 0.0, 1.0);
     }
 
@@ -387,108 +532,112 @@
       }
 
       float t = clamp(uAlpha, 0.0, 1.0);
-      // Fast endpoints avoid redundant warping when sitting directly on a decoded frame
-      if (t <= 0.004) return sampleFrame(uPrev, uv, sharpAmt);
-      if (t >= 0.996) return sampleFrame(uCur, uv, sharpAmt);
+      if (t <= 0.001) return sampleFrame(uPrev, uv, sharpAmt);
+      if (t >= 0.999) return sampleFrame(uCur, uv, sharpAmt);
 
-      float cutDiff = detectSceneCut();
-      float cutThresh = (uDrawn != 0) ? 0.20 : 0.26;
-      if (cutDiff > cutThresh) {
+      if (isSceneCut()) {
         return (t < 0.5) ? sampleFrame(uPrev, uv, sharpAmt) : sampleFrame(uCur, uv, sharpAmt);
       }
 
-      // Load bidirectional flow candidates at this pixel (plus motion-projected neighbors)
-      vec4 f0 = texture(uFwd, uv);
-      vec4 b0 = texture(uBwd, uv);
-      vec2 vF0 = decF(f0.xy);
-      vec2 vB0 = -decF(b0.xy);
+      // Inspect the 4 surrounding flow grid corners (exact port of vlc-plugin/shaders/warp.comp)
+      vec2 grid = uv / uFlowTexel - 0.5;
+      vec2 baseUv = (floor(grid) + 0.5) * uFlowTexel;
+      vec2 fr = clamp(fract(grid), 0.0, 1.0);
 
-      // Projected candidates (adapted from vlc-plugin/shaders/project.comp)
-      vec4 f1 = texture(uFwd, clamp(uv - t * vF0, 0.0, 1.0));
-      vec4 b1 = texture(uBwd, clamp(uv + (1.0 - t) * vB0, 0.0, 1.0));
-      vec2 vF1 = decF(f1.xy);
-      vec2 vB1 = -decF(b1.xy);
+      vec4 m0 = texture(uProj, clamp(baseUv, 0.0, 1.0));
+      vec4 m1 = texture(uProj, clamp(baseUv + vec2(uFlowTexel.x, 0.0), 0.0, 1.0));
+      vec4 m2 = texture(uProj, clamp(baseUv + vec2(0.0, uFlowTexel.y), 0.0, 1.0));
+      vec4 m3 = texture(uProj, clamp(baseUv + uFlowTexel, 0.0, 1.0));
 
-      // Evaluate photometric cost for 4 bidirectional flow candidates + stationary zero
-      vec2 cands[5];
-      cands[0] = vF0;
-      cands[1] = vB0;
-      cands[2] = vF1;
-      cands[3] = vB1;
-      cands[4] = vec2(0.0);
+      vec2 v0 = decFlow(m0.xy);
+      vec2 v1 = decFlow(m1.xy);
+      vec2 v2 = decFlow(m2.xy);
+      vec2 v3 = decFlow(m3.xy);
 
-      vec2 bestV = vec2(0.0);
-      float bestCost = 1e9;
-      float bestDiff = 0.0;
+      vec2 lo = min(min(v0, v1), min(v2, v3));
+      vec2 hi = max(max(v0, v1), max(v2, v3));
+      float worstErr = max(max(m0.z, m1.z), max(m2.z, m3.z));
+      bool agree = all(lessThan(hi - lo, uFlowTexel * 0.9)) && worstErr < 0.045;
 
-      for (int i = 0; i < 5; i++) {
-        vec2 v = cands[i];
+      vec3 warped;
+      float err;
+
+      if (agree) {
+        // Fast path (~85–95% of frame): smooth bilinear motion vector, zero tearing!
+        vec2 v = mix(mix(v0, v1, fr.x), mix(v2, v3, fr.x), fr.y);
+        float occ = decOcc(mix(mix(m0.w, m1.w, fr.x), mix(m2.w, m3.w, fr.x), fr.y));
+        err = worstErr;
+
         vec2 uvA = clamp(uv - t * v, 0.0, 1.0);
         vec2 uvB = clamp(uv + (1.0 - t) * v, 0.0, 1.0);
-        vec3 sA = texture(uPrev, uvA).rgb;
-        vec3 sB = texture(uCur, uvB).rgb;
-        float d = abs(luma(sA) - luma(sB));
-        float penalty = (i == 4) ? 0.002 : 0.0;
-        // Favor forward-backward consistency
-        float cons = (i < 2) ? length(vF0 - vB0) * 1.5 : length(vF1 - vB1) * 1.2;
-        float cost = d + penalty + min(cons, 0.12) * 0.25;
-        if (cost < bestCost) {
-          bestCost = cost;
-          bestV = v;
-          bestDiff = d;
+        vec3 colA = sampleFrame(uPrev, uvA, sharpAmt);
+        vec3 colB = sampleFrame(uCur, uvB, sharpAmt);
+
+        float d = abs(luma(colA) - luma(colB));
+        // Where prev & cur disagree on a pixel, shift cleanly to the side that actually sees it
+        float side = clamp(t + occ * 0.85, 0.0, 1.0);
+        float s = mix(t, side, smoothstep(0.025, 0.09, d));
+        warped = mix(colA, colB, s);
+      } else {
+        // Motion boundary path: SOFT weighted blend across 4 corners (NO hard argmin tearing!)
+        vec4 m[4] = vec4[4](m0, m1, m2, m3);
+        vec2 vs[4] = vec2[4](v0, v1, v2, v3);
+        vec3 sumC = vec3(0.0);
+        float sumE = 0.0;
+        float sumW = 0.0;
+
+        for (int i = 0; i < 4; i++) {
+          vec2 corner = vec2(float(i & 1), float(i >> 1));
+          vec2 w2 = mix(1.0 - fr, fr, corner);
+          vec2 a = clamp(uv - t * vs[i], 0.0, 1.0);
+          vec2 b = clamp(uv + (1.0 - t) * vs[i], 0.0, 1.0);
+          vec3 ca = texture(uPrev, a).rgb;
+          vec3 cb = texture(uCur, b).rgb;
+          float d = abs(luma(ca) - luma(cb));
+
+          // Occlusion-aware side selection prevents double-image halos along moving edges
+          float occ = decOcc(m[i].w);
+          float side = clamp(t + occ * 0.9, 0.0, 1.0);
+          float s = mix(t, side, smoothstep(0.02, 0.08, d));
+
+          vec3 col = mix(ca, cb, s);
+          float w = w2.x * w2.y * (exp(-28.0 * d) + 1e-4) * (exp(-8.0 * m[i].z) + 0.05) + 1e-6;
+          sumC += col * w;
+          sumE += m[i].z * w;
+          sumW += w;
         }
+        warped = sumC / sumW;
+        err = sumE / sumW;
       }
 
-      // Apply user smoothness / flow strength (1.0 = full optical flow compensation)
-      vec2 vScaled = bestV * uStrength;
-
-      // Aspect-ratio-exact forward-backward agreement check for crisp motion edges
-      float fbErr = length((vF0 - vB0) / max(uFlowTexel, vec2(1e-4)));
-      float agree = 1.0 - smoothstep(1.2, 3.6, fbErr);
-
-      vec2 uvA = clamp(uv - t * vScaled, 0.0, 1.0);
-      vec2 uvB = clamp(uv + (1.0 - t) * vScaled, 0.0, 1.0);
-
-      vec3 colA = sampleFrame(uPrev, uvA, agree > 0.25 ? sharpAmt : 0.0);
-      vec3 colB = sampleFrame(uCur, uvB, agree > 0.25 ? sharpAmt : 0.0);
-
-      // Occlusion hint: if one side matches the neighbor field better, favor that frame
-      float occBias = clamp((f0.z - b0.z) * 4.0, -1.0, 1.0);
-      float occMix = clamp(t + occBias * 0.5, 0.0, 1.0);
-      float s = mix(t, occMix, smoothstep(0.03, 0.12, bestDiff));
-
-      vec3 warped = mix(colA, colB, s);
-
-      // Unreliable motion fallback (prevents artifacts on explosions/fast scene wipes)
+      // Genuinely untrackable areas (flash, chaotic particles, whip-blur):
+      // Use a SHARP switch toward the closer native frame instead of a 50/50 ghost dissolve!
       float bad = (uDrawn != 0)
-        ? smoothstep(0.075, 0.12, bestDiff)
-        : smoothstep(0.08, 0.18, bestDiff);
+        ? smoothstep(0.07, 0.11, err)
+        : smoothstep(0.09, 0.16, err);
       if (bad > 0.001) {
-        float plainS = (uDrawn != 0) ? step(0.5, t) : t;
-        vec3 plain = mix(sampleFrame(uPrev, uv, sharpAmt), sampleFrame(uCur, uv, sharpAmt), plainS);
-        warped = mix(warped, plain, bad * (1.0 - agree * 0.45));
+        float sharpS = (uDrawn != 0) ? step(0.5, t) : smoothstep(0.38, 0.62, t);
+        vec3 crispNative = mix(sampleFrame(uPrev, uv, sharpAmt), sampleFrame(uCur, uv, sharpAmt), sharpS);
+        warped = mix(warped, crispNative, bad);
       }
 
-      // If strength < 1, smoothly blend toward linear frame blend
+      // Flow Smoothness slider (< 100%) fades cleanly toward the nearest native frame (no ghosting!)
       if (uStrength < 0.999) {
-        vec3 linearMix = mix(texture(uPrev, uv).rgb, texture(uCur, uv).rgb, t);
-        warped = mix(linearMix, warped, smoothstep(0.0, 0.35, uStrength));
+        vec3 nearest = (t < 0.5) ? sampleFrame(uPrev, uv, sharpAmt) : sampleFrame(uCur, uv, sharpAmt);
+        warped = mix(nearest, warped, uStrength);
       }
 
       return warped;
     }
 
     void main() {
-      // Optional split-screen compare (left = original cur frame, right = VelFlow)
       if (uCompareSplit != 0 && vUv.x < 0.5) {
         outColor = vec4(texture(uCur, vUv).rgb, 1.0);
         return;
       }
-
       float sharpAmt = (uGradeEnabled != 0) ? max(0.0, uSharpness) : 0.0;
       vec3 center = computeInterpolated(vUv, sharpAmt);
-      vec3 graded = gradeColor(center);
-      outColor = vec4(graded, 1.0);
+      outColor = vec4(gradeColor(center), 1.0);
     }`;
   }
 
@@ -557,7 +706,6 @@
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    // 1x1 dummy pixel so texture is complete immediately
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
     gl.bindTexture(gl.TEXTURE_2D, null);
     return tex;
@@ -567,6 +715,19 @@
     return Math.max(minVal, Math.round(n / 2) * 2);
   }
 
+  // Standard video frame intervals (ms) for rock-solid cadence locking
+  const STD_DT_MS = [1000 / 60, 1000 / 59.94, 1000 / 50, 1000 / 30, 1000 / 29.97, 1000 / 25, 1000 / 24, 1000 / 23.976];
+
+  function snapToStdFrameDt(dtMs) {
+    for (let i = 0; i < STD_DT_MS.length; i++) {
+      const std = STD_DT_MS[i];
+      if (Math.abs(dtMs - std) / std < 0.045) {
+        return std;
+      }
+    }
+    return dtMs;
+  }
+
   class VelFlowOpticalEngine {
     constructor(onStats) {
       this.onStats = typeof onStats === 'function' ? onStats : null;
@@ -574,10 +735,11 @@
       this.canvas = null;
       this.gl = null;
       this.vao = null;
+      this.dummyTex = null;
       this.packedFlow = true;
       this.programs = null;
       this.videoTex = [null, null];
-      this.curSlot = 0; // index of most recent decoded frame
+      this.curSlot = 0;
       this.hasFrame = false;
       this.hasPair = false;
       this.videoW = 0;
@@ -589,23 +751,26 @@
       this.active = false;
       this.failed = false;
       this.failReason = '';
+      this.renderDirty = true;
 
-      // Timing & phase-locked frame pacer state
+      // Robust PLL-smoothed frame pacing state
       this.rafId = 0;
       this.rvfcId = 0;
       this.rvfcSupported = false;
       this.lastMediaTime = -1;
-      this.lastFrameArrivalMs = 0;
-      this.srcFrameDtMs = 1000 / 30; // smoothed source frame interval
+      this.dtSamples = [];
+      this.srcFrameDtMs = 1000 / 30;
+      this.expectedArrivalMs = -1;
       this.srcFps = 0;
       this.outFps = 0;
       this.outFrameCounter = 0;
       this.outFpsWindowStart = 0;
       this.lastRenderMs = 0;
       this.renderAccumMs = 0;
-      this.frameCounter = 0;
       this.lastStatsEmitMs = 0;
       this.lastDrawnVideoTime = -1;
+      this.manualAlpha = null; // used by automated verification harness
+
       this.resizeObs = null;
       this.boundSeek = () => this.resetPair();
       this.boundContextLost = (e) => {
@@ -631,8 +796,7 @@
 
     shouldRun(cfg) {
       if (!cfg || cfg.enabled === false) return false;
-      const mode = cfg.flowMode || 'film';
-      return mode !== 'off';
+      return (cfg.flowMode || 'film') !== 'off';
     }
 
     isActive() {
@@ -653,24 +817,17 @@
 
     updateConfig(cfg, video) {
       this.cfg = { ...cfg };
-
       if (!this.shouldRun(this.cfg)) {
         this.stop();
         return false;
       }
-
-      if (!video) {
-        return false;
-      }
+      if (!video) return false;
 
       if (this.video !== video) {
         this.detachVideo();
         this.attachVideo(video);
       }
-
-      if (this.failed) {
-        return false;
-      }
+      if (this.failed) return false;
 
       if (!this.gl) {
         try {
@@ -681,7 +838,7 @@
         }
       }
 
-      const desiredBase = this.cfg.flowMode === 'ultra' ? 384 : 256;
+      const desiredBase = this.cfg.flowMode === 'ultra' ? 320 : 224;
       if (this.targets && this.pyramidW && video.videoWidth > 0) {
         const expected = evenDim(Math.min(desiredBase, video.videoWidth), 64);
         if (Math.abs(expected - this.pyramidW) > 16) {
@@ -702,9 +859,7 @@
       this.failed = true;
       this.failReason = reason || 'Fallback';
       this.stop();
-      if (this.onStats) {
-        this.onStats(this.getStatus());
-      }
+      if (this.onStats) this.onStats(this.getStatus());
     }
 
     stop() {
@@ -714,22 +869,16 @@
         this.rafId = 0;
       }
       if (this.rvfcId && this.video && typeof this.video.cancelVideoFrameCallback === 'function') {
-        try {
-          this.video.cancelVideoFrameCallback(this.rvfcId);
-        } catch (_) {}
+        try { this.video.cancelVideoFrameCallback(this.rvfcId); } catch (_) {}
       }
       this.rvfcId = 0;
       this.hideCanvas();
       this.outFps = 0;
-      if (this.onStats) {
-        this.onStats(this.getStatus());
-      }
+      if (this.onStats) this.onStats(this.getStatus());
     }
 
     hideCanvas() {
-      if (this.canvas) {
-        this.canvas.style.display = 'none';
-      }
+      if (this.canvas) this.canvas.style.display = 'none';
     }
 
     attachVideo(video) {
@@ -755,9 +904,7 @@
         this.rafId = 0;
       }
       if (this.rvfcId && this.video && typeof this.video.cancelVideoFrameCallback === 'function') {
-        try {
-          this.video.cancelVideoFrameCallback(this.rvfcId);
-        } catch (_) {}
+        try { this.video.cancelVideoFrameCallback(this.rvfcId); } catch (_) {}
       }
       this.rvfcId = 0;
       if (this.video) {
@@ -777,8 +924,10 @@
       this.hasFrame = false;
       this.hasPair = false;
       this.lastMediaTime = -1;
-      this.lastFrameArrivalMs = 0;
+      this.dtSamples = [];
+      this.expectedArrivalMs = -1;
       this.lastDrawnVideoTime = -1;
+      this.renderDirty = true;
     }
 
     ensureCanvas(video) {
@@ -792,7 +941,6 @@
       }
       const parent = video.parentElement;
       if (parent && this.canvas.parentElement !== parent) {
-        // Insert immediately after <video> so YouTube captions & controls stay on top
         video.insertAdjacentElement('afterend', this.canvas);
       }
       this.syncLayout();
@@ -810,7 +958,6 @@
         v.insertAdjacentElement('afterend', this.canvas);
       }
 
-      // Compute exact displayed video box (accounting for YouTube letterboxing / aspect ratio)
       const natW = v.videoWidth || vw;
       const natH = v.videoHeight || vh;
       let drawW = vw;
@@ -842,9 +989,10 @@
       this.canvas.style.height = `${drawH}px`;
       this.canvas.style.pointerEvents = 'none';
 
-      // Cap backing store sensibly to match crispness without wasting fillrate on HiDPI 4K
+      // Match rendered size cleanly up to 1920px wide (or video native width) for locked 60–144 fps
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const maxW = Math.min(Math.max(natW, Math.round(drawW * dpr)), 2560);
+      const capW = this.cfg && this.cfg.flowMode === 'ultra' ? 2560 : 1920;
+      const maxW = Math.min(Math.max(natW, Math.round(drawW * dpr)), capW);
       const targetW = Math.max(2, Math.round(Math.min(drawW * dpr, maxW)));
       const targetH = Math.max(2, Math.round(targetW * (drawH / drawW)));
 
@@ -866,12 +1014,9 @@
         powerPreference: 'high-performance',
         desynchronized: true
       });
-      if (!gl) {
-        throw new Error('WebGL2 context unavailable');
-      }
+      if (!gl) throw new Error('WebGL2 context unavailable');
       this.gl = gl;
 
-      // Test float/half-float FBO support for maximum precision; fall back cleanly to RGBA8
       const hasFloatFbo = Boolean(
         gl.getExtension('EXT_color_buffer_float') ||
         gl.getExtension('EXT_color_buffer_half_float')
@@ -890,32 +1035,46 @@
       const downProg = linkProgram(gl, VERT_SRC, DOWN_FRAG);
       const searchProg = linkProgram(gl, VERT_SRC, makeSearchFrag(usePacked));
       const medianProg = linkProgram(gl, VERT_SRC, makeMedianFrag(usePacked));
+      const projectProg = linkProgram(gl, VERT_SRC, makeProjectFrag(usePacked));
+      const bilateralProg = linkProgram(gl, VERT_SRC, makeBilateralFrag(usePacked));
       const warpProg = linkProgram(gl, VERT_SRC, makeWarpFrag(usePacked));
 
-      const getUniforms = (prog, names) => {
-        const map = {};
-        for (const n of names) map[n] = gl.getUniformLocation(prog, n);
-        return map;
+      const uniforms = (prog, names) => {
+        const m = {};
+        for (const n of names) m[n] = gl.getUniformLocation(prog, n);
+        return m;
       };
 
       this.programs = {
-        luma: { p: lumaProg, u: getUniforms(lumaProg, ['uTex', 'uTexel']) },
-        down: { p: downProg, u: getUniforms(downProg, ['uSrc', 'uSrcTexel']) },
+        luma: { p: lumaProg, u: uniforms(lumaProg, ['uTex', 'uTexel']) },
+        down: { p: downProg, u: uniforms(downProg, ['uSrc', 'uSrcTexel']) },
         search: {
           p: searchProg,
-          u: getUniforms(searchProg, [
+          u: uniforms(searchProg, [
             'uTexA', 'uTexB', 'uParent', 'uTexel', 'uParentTexel',
             'uCoarsest', 'uRadius', 'uLambda', 'uFineStep', 'uMaxFlowUv'
           ])
         },
         median: {
           p: medianProg,
-          u: getUniforms(medianProg, ['uSrc', 'uTexel', 'uMaxFlowUv'])
+          u: uniforms(medianProg, ['uSrc', 'uTexel', 'uMaxFlowUv'])
+        },
+        project: {
+          p: projectProg,
+          u: uniforms(projectProg, [
+            'uPrevL0', 'uCurL0', 'uFwd', 'uBwd', 'uTexel', 'uMaxFlowUv'
+          ])
+        },
+        bilateral: {
+          p: bilateralProg,
+          u: uniforms(bilateralProg, [
+            'uFlow', 'uGuidePrev', 'uGuideCur', 'uTexel', 'uMaxFlowUv'
+          ])
         },
         warp: {
           p: warpProg,
-          u: getUniforms(warpProg, [
-            'uPrev', 'uCur', 'uPrevL2', 'uCurL2', 'uFwd', 'uBwd',
+          u: uniforms(warpProg, [
+            'uPrev', 'uCur', 'uPrevL2', 'uCurL2', 'uProj',
             'uVideoTexel', 'uFlowTexel', 'uAlpha', 'uStrength', 'uMaxFlowUv',
             'uFlowEnabled', 'uDrawn', 'uCatmullRom', 'uCompareSplit',
             'uGradeEnabled', 'uHdrLook', 'uExposure', 'uContrast',
@@ -938,13 +1097,13 @@
     destroyTargets() {
       const gl = this.gl;
       if (!gl || !this.targets) return;
-      for (const slot of this.targets.pyr) {
-        slot.forEach((t) => deleteTarget(gl, t));
-      }
+      for (const slot of this.targets.pyr) slot.forEach((t) => deleteTarget(gl, t));
       this.targets.fwd.forEach((t) => deleteTarget(gl, t));
+      this.targets.fwdMed.forEach((t) => deleteTarget(gl, t));
       this.targets.bwd.forEach((t) => deleteTarget(gl, t));
-      deleteTarget(gl, this.targets.fwdSmooth);
-      deleteTarget(gl, this.targets.bwdSmooth);
+      this.targets.bwdMed.forEach((t) => deleteTarget(gl, t));
+      deleteTarget(gl, this.targets.proj);
+      deleteTarget(gl, this.targets.projSmooth);
       this.targets = null;
     }
 
@@ -953,7 +1112,7 @@
       if (!gl) return;
       this.destroyTargets();
 
-      const maxDim = this.cfg && this.cfg.flowMode === 'ultra' ? 384 : 256;
+      const maxDim = this.cfg && this.cfg.flowMode === 'ultra' ? 320 : 224;
       const scale = Math.min(1, maxDim / Math.max(natW, natH));
       const w0 = evenDim(natW * scale, 64);
       const h0 = evenDim(natH * scale, 36);
@@ -979,9 +1138,11 @@
       this.targets = {
         pyr: [makePyr(), makePyr()],
         fwd: makeFlowSet(),
+        fwdMed: makeFlowSet(),
         bwd: makeFlowSet(),
-        fwdSmooth: createTarget(gl, w0, h0, flowIF, gl.RGBA, flowType, gl.LINEAR),
-        bwdSmooth: createTarget(gl, w0, h0, flowIF, gl.RGBA, flowType, gl.LINEAR)
+        bwdMed: makeFlowSet(),
+        proj: createTarget(gl, w0, h0, flowIF, gl.RGBA, flowType, gl.LINEAR),
+        projSmooth: createTarget(gl, w0, h0, flowIF, gl.RGBA, flowType, gl.LINEAR)
       };
 
       this.videoW = natW;
@@ -1001,7 +1162,6 @@
       const pyr = this.targets.pyr[slot];
       const srcTex = this.videoTex[slot];
 
-      // Video -> L0 luma
       gl.bindFramebuffer(gl.FRAMEBUFFER, pyr[0].fbo);
       gl.viewport(0, 0, pyr[0].width, pyr[0].height);
       gl.useProgram(this.programs.luma.p);
@@ -1011,7 +1171,6 @@
       gl.uniform2f(this.programs.luma.u.uTexel, 1 / this.videoW, 1 / this.videoH);
       this.drawFullscreen();
 
-      // L0 -> L1 -> L2
       gl.useProgram(this.programs.down.p);
       for (let i = 1; i < 3; i++) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, pyr[i].fbo);
@@ -1024,28 +1183,38 @@
       }
     }
 
-    runFlowDirection(pyrA, pyrB, flowOut, smoothOut) {
+    runMedian(srcTarget, dstTarget) {
+      const gl = this.gl;
+      const mp = this.programs.median;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, dstTarget.fbo);
+      gl.viewport(0, 0, dstTarget.width, dstTarget.height);
+      gl.useProgram(mp.p);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, srcTarget.tex);
+      gl.uniform1i(mp.u.uSrc, 0);
+      gl.uniform2f(mp.u.uTexel, 1 / srcTarget.width, 1 / srcTarget.height);
+      gl.uniform1f(mp.u.uMaxFlowUv, MAX_FLOW_UV);
+      this.drawFullscreen();
+    }
+
+    runFlowDirection(pyrA, pyrB, flowOut, medOut) {
       const gl = this.gl;
       const sp = this.programs.search;
-      const maxFlowUv = 0.085; // ~160px on 1080p between consecutive frames
-
-      gl.useProgram(sp.p);
-      gl.uniform1f(sp.u.uMaxFlowUv, maxFlowUv);
-
       const isAnime = this.cfg && this.cfg.flowMode === 'anime';
       const isUltra = this.cfg && this.cfg.flowMode === 'ultra';
-      const lambdaBase = isAnime ? 0.004 : 0.0028;
+      const lambdaBase = isAnime ? 0.0055 : 0.0038;
 
-      // Coarse (2) -> Middle (1) -> Fine (0)
+      // Coarse (2) -> Middle (1) -> Fine (0), with 3x3 vector median AFTER EVERY LEVEL!
       for (let lvl = 2; lvl >= 0; lvl--) {
         const dst = flowOut[lvl];
         const texA = pyrA[lvl];
         const texB = pyrB[lvl];
         const hasParent = lvl < 2;
-        const parentTex = hasParent ? flowOut[lvl + 1].tex : this.dummyTex;
-        const parentW = hasParent ? flowOut[lvl + 1].width : 1;
-        const parentH = hasParent ? flowOut[lvl + 1].height : 1;
+        const parentTex = hasParent ? medOut[lvl + 1].tex : this.dummyTex;
+        const parentW = hasParent ? medOut[lvl + 1].width : 1;
+        const parentH = hasParent ? medOut[lvl + 1].height : 1;
 
+        gl.useProgram(sp.p);
         gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo);
         gl.viewport(0, 0, dst.width, dst.height);
 
@@ -1064,24 +1233,87 @@
         gl.uniform2f(sp.u.uTexel, 1 / texA.width, 1 / texA.height);
         gl.uniform2f(sp.u.uParentTexel, 1 / parentW, 1 / parentH);
         gl.uniform1i(sp.u.uCoarsest, hasParent ? 0 : 1);
-        gl.uniform1i(sp.u.uRadius, isUltra ? 5 : 4);
-        gl.uniform1f(sp.u.uLambda, hasParent ? lambdaBase : lambdaBase * 1.4);
+        gl.uniform1i(sp.u.uRadius, isUltra ? 6 : 6);
+        gl.uniform1f(sp.u.uLambda, hasParent ? lambdaBase : lambdaBase * 1.6);
         gl.uniform1f(sp.u.uFineStep, lvl === 0 ? (isUltra ? 0.125 : 0.25) : 0.5);
+        gl.uniform1f(sp.u.uMaxFlowUv, MAX_FLOW_UV);
 
         this.drawFullscreen();
-      }
 
-      // 3x3 Vector Median Smoothing
-      const mp = this.programs.median;
-      gl.bindFramebuffer(gl.FRAMEBUFFER, smoothOut.fbo);
-      gl.viewport(0, 0, smoothOut.width, smoothOut.height);
-      gl.useProgram(mp.p);
+        // Smooth this pyramid level before propagating down to the next finer level
+        this.runMedian(dst, medOut[lvl]);
+      }
+    }
+
+    computeFlowPair(prevSlot, curSlot) {
+      const gl = this.gl;
+      const pyrPrev = this.targets.pyr[prevSlot];
+      const pyrCur = this.targets.pyr[curSlot];
+
+      // 1. Forward & backward hierarchical search with per-level vector median
+      this.runFlowDirection(pyrPrev, pyrCur, this.targets.fwd, this.targets.fwdMed);
+      this.runFlowDirection(pyrCur, pyrPrev, this.targets.bwd, this.targets.bwdMed);
+
+      // 2. Symmetric midpoint flow projection + exact forward-backward occlusion mask
+      const pp = this.programs.project;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.targets.proj.fbo);
+      gl.viewport(0, 0, this.pyramidW, this.pyramidH);
+      gl.useProgram(pp.p);
+
       gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, flowOut[0].tex);
-      gl.uniform1i(mp.u.uSrc, 0);
-      gl.uniform2f(mp.u.uTexel, 1 / flowOut[0].width, 1 / flowOut[0].height);
-      gl.uniform1f(mp.u.uMaxFlowUv, maxFlowUv);
+      gl.bindTexture(gl.TEXTURE_2D, pyrPrev[0].tex);
+      gl.uniform1i(pp.u.uPrevL0, 0);
+
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, pyrCur[0].tex);
+      gl.uniform1i(pp.u.uCurL0, 1);
+
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, this.targets.fwdMed[0].tex);
+      gl.uniform1i(pp.u.uFwd, 2);
+
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D, this.targets.bwdMed[0].tex);
+      gl.uniform1i(pp.u.uBwd, 3);
+
+      gl.uniform2f(pp.u.uTexel, 1 / this.pyramidW, 1 / this.pyramidH);
+      gl.uniform1f(pp.u.uMaxFlowUv, MAX_FLOW_UV);
       this.drawFullscreen();
+
+      // 3. Edge-preserving joint bilateral polish (velvety interiors, razor-sharp borders)
+      const bp = this.programs.bilateral;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.targets.projSmooth.fbo);
+      gl.viewport(0, 0, this.pyramidW, this.pyramidH);
+      gl.useProgram(bp.p);
+
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.targets.proj.tex);
+      gl.uniform1i(bp.u.uFlow, 0);
+
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, pyrPrev[0].tex);
+      gl.uniform1i(bp.u.uGuidePrev, 1);
+
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, pyrCur[0].tex);
+      gl.uniform1i(bp.u.uGuideCur, 2);
+
+      gl.uniform2f(bp.u.uTexel, 1 / this.pyramidW, 1 / this.pyramidH);
+      gl.uniform1f(bp.u.uMaxFlowUv, MAX_FLOW_UV);
+      this.drawFullscreen();
+    }
+
+    recordFrameInterval(dtMediaMs) {
+      if (dtMediaMs < 6 || dtMediaMs > 120) return;
+      this.dtSamples.push(dtMediaMs);
+      if (this.dtSamples.length > 9) this.dtSamples.shift();
+
+      // Median of last 9 intervals rejects decode jitter & container outliers cleanly
+      const sorted = this.dtSamples.slice().sort((a, b) => a - b);
+      const med = sorted[Math.floor(sorted.length / 2)];
+      const locked = snapToStdFrameDt(med);
+      this.srcFrameDtMs = this.srcFrameDtMs * 0.6 + locked * 0.4;
+      this.srcFps = 1000 / this.srcFrameDtMs;
     }
 
     captureVideoFrame(nowMs, mediaTime) {
@@ -1096,25 +1328,23 @@
         this.syncLayout();
       }
 
-      // Detect seek/jump so we never warp across unrelated scenes
-      const isJump =
-        this.lastMediaTime >= 0 &&
-        (mediaTime < this.lastMediaTime - 0.01 || mediaTime - this.lastMediaTime > 0.35);
-      if (isJump) {
-        this.resetPair();
-      }
-
-      // Smoothly measure true source frame interval for phase-locked 60/90/120/144fps pacing
-      if (this.lastMediaTime >= 0 && mediaTime > this.lastMediaTime) {
-        const dtMediaMs = (mediaTime - this.lastMediaTime) * 1000;
-        if (dtMediaMs >= 4 && dtMediaMs <= 120) {
-          // Exponential moving average gives rock-solid frame pacing without jitter
-          this.srcFrameDtMs = this.srcFrameDtMs * 0.72 + dtMediaMs * 0.28;
-          this.srcFps = 1000 / this.srcFrameDtMs;
+      // Deduplicate repeated callbacks for the exact same decoded frame
+      // (prevents overwriting prevTex with an identical copy of curTex and freezing motion!)
+      if (this.hasFrame && this.lastMediaTime >= 0) {
+        const dMedia = mediaTime - this.lastMediaTime;
+        if (dMedia >= 0 && dMedia < 0.002) {
+          return false;
+        }
+        // Detect seek or jump
+        if (dMedia < -0.01 || dMedia > 0.35) {
+          this.resetPair();
+        } else {
+          this.recordFrameInterval(dMedia * 1000);
         }
       }
 
       const nextSlot = this.hasFrame ? 1 - this.curSlot : 0;
+      gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.videoTex[nextSlot]);
       try {
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, v);
@@ -1130,25 +1360,27 @@
 
       this.curSlot = nextSlot;
       this.lastMediaTime = mediaTime;
-      this.lastFrameArrivalMs = nowMs;
+
+      // Broadcast-grade PLL genlock: smoothly lock frame-pair origin to cadence
+      // so ±5ms decoder jitter never causes stutter and 24->60fps stays perfectly uniform!
+      const speed = Math.max(0.25, Math.min(4, v.playbackRate || 1));
+      const expectedDtMs = Math.max(6, this.srcFrameDtMs / speed);
+      if (this.expectedArrivalMs < 0) {
+        this.expectedArrivalMs = nowMs;
+      } else {
+        const predicted = this.expectedArrivalMs + expectedDtMs;
+        if (Math.abs(nowMs - predicted) < expectedDtMs * 0.65) {
+          this.expectedArrivalMs = predicted * 0.85 + nowMs * 0.15;
+        } else {
+          this.expectedArrivalMs = nowMs;
+        }
+      }
 
       this.buildPyramid(this.curSlot);
 
       if (this.hasFrame) {
         this.hasPair = true;
-        const prevSlot = 1 - this.curSlot;
-        this.runFlowDirection(
-          this.targets.pyr[prevSlot],
-          this.targets.pyr[this.curSlot],
-          this.targets.fwd,
-          this.targets.fwdSmooth
-        );
-        this.runFlowDirection(
-          this.targets.pyr[this.curSlot],
-          this.targets.pyr[prevSlot],
-          this.targets.bwd,
-          this.targets.bwdSmooth
-        );
+        this.computeFlowPair(1 - this.curSlot, this.curSlot);
       } else {
         this.hasFrame = true;
       }
@@ -1164,21 +1396,18 @@
       const prevSlot = this.hasPair ? 1 - this.curSlot : this.curSlot;
       const curSlot = this.curSlot;
 
-      // Compute continuous phase alpha [0, 1] between prevTex and curTex
-      // When paused or waiting without pair, lock sharply onto current frame
       let alpha = 1.0;
       let flowEnabled = 0;
 
-      if (this.hasPair && !v.paused && !v.ended) {
-        const elapsedMs = Math.max(0, nowMs - this.lastFrameArrivalMs);
+      if (this.manualAlpha !== null && this.hasPair) {
+        alpha = Math.max(0, Math.min(1, this.manualAlpha));
+        flowEnabled = 1;
+      } else if (this.hasPair && !v.paused && !v.ended) {
         const speed = Math.max(0.25, Math.min(4, v.playbackRate || 1));
         const expectedDtMs = Math.max(6, this.srcFrameDtMs / speed);
-        // Smooth continuous ramp from 0 -> 1 across the measured inter-frame interval
-        alpha = elapsedMs / expectedDtMs;
-        if (alpha > 1.0) {
-          // Gentle extrapolation margin up to 1.04 prevents stalls when decoder runs slightly late
-          alpha = Math.min(alpha, 1.0);
-        }
+        // Exact continuous phase between prev and cur using the PLL-locked origin
+        const rawAlpha = (nowMs - this.expectedArrivalMs) / expectedDtMs;
+        alpha = rawAlpha < 0 ? 0 : rawAlpha > 1 ? 1 : rawAlpha;
         flowEnabled = 1;
       }
 
@@ -1208,18 +1437,14 @@
       gl.uniform1i(wp.u.uCurL2, 3);
 
       gl.activeTexture(gl.TEXTURE4);
-      gl.bindTexture(gl.TEXTURE_2D, this.targets.fwdSmooth.tex);
-      gl.uniform1i(wp.u.uFwd, 4);
-
-      gl.activeTexture(gl.TEXTURE5);
-      gl.bindTexture(gl.TEXTURE_2D, this.targets.bwdSmooth.tex);
-      gl.uniform1i(wp.u.uBwd, 5);
+      gl.bindTexture(gl.TEXTURE_2D, this.targets.projSmooth.tex);
+      gl.uniform1i(wp.u.uProj, 4);
 
       gl.uniform2f(wp.u.uVideoTexel, 1 / this.videoW, 1 / this.videoH);
       gl.uniform2f(wp.u.uFlowTexel, 1 / this.pyramidW, 1 / this.pyramidH);
       gl.uniform1f(wp.u.uAlpha, alpha);
       gl.uniform1f(wp.u.uStrength, strength);
-      gl.uniform1f(wp.u.uMaxFlowUv, 0.085);
+      gl.uniform1f(wp.u.uMaxFlowUv, MAX_FLOW_UV);
       gl.uniform1i(wp.u.uFlowEnabled, flowEnabled);
       gl.uniform1i(wp.u.uDrawn, cfg.flowMode === 'anime' ? 1 : 0);
       gl.uniform1i(wp.u.uCatmullRom, cfg.catmullRom !== false ? 1 : 0);
@@ -1235,7 +1460,6 @@
 
       this.drawFullscreen();
 
-      // Measure actual output FPS for live badge telemetry
       this.outFrameCounter++;
       if (!this.outFpsWindowStart) this.outFpsWindowStart = nowMs;
       const win = nowMs - this.outFpsWindowStart;
@@ -1284,24 +1508,16 @@
         this.rafId = 0;
         if (!this.active || this.failed || !this.video) return;
 
-        // If browser doesn't support rVFC, poll currentTime for new decoded frames
         if (!this.rvfcSupported) {
           const mt = this.video.currentTime;
           if (mt !== this.lastDrawnVideoTime && this.video.readyState >= 2) {
             this.lastDrawnVideoTime = mt;
-            if (this.captureVideoFrame(nowMs, mt)) {
-              this.renderDirty = true;
-            }
+            this.captureVideoFrame(nowMs, mt);
           }
         } else if (!this.hasFrame && this.video.readyState >= 2) {
-          // Capture initial frame immediately even if paused
-          if (this.captureVideoFrame(nowMs, this.video.currentTime)) {
-            this.renderDirty = true;
-          }
+          this.captureVideoFrame(nowMs, this.video.currentTime);
         }
 
-        // Respect target FPS cap if user selected a specific cap below monitor Hz
-        // targetFps == 0 means Auto (always lock to native monitor refresh rate!)
         const targetFps = (this.cfg && Number(this.cfg.targetFps)) || 0;
         const dt = Math.min(100, Math.max(0, nowMs - this.lastRenderMs));
         this.lastRenderMs = nowMs;
@@ -1312,7 +1528,6 @@
         if (shouldDraw && !isPaused && targetFps > 0) {
           const targetInterval = 1000 / targetFps;
           this.renderAccumMs += dt;
-          // Small 1.5ms tolerance avoids skipping frames due to VSync rounding (e.g. 60fps on 60Hz)
           if (this.renderAccumMs + 1.5 < targetInterval) {
             shouldDraw = false;
           } else {

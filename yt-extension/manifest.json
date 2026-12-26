@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "VelFlow — YouTube Optical Flow & HDR Glow",
   "short_name": "VelFlow",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Real-time WebGL2 Optical Flow frame interpolation (60–144+ fps), HDR Glow, Anime Pop & sharpening for YouTube + 1-click VLC launch.",
   "icons": {
     "16": "icons/icon16.png",
