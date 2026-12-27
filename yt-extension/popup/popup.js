@@ -44,11 +44,30 @@ const DEFAULTS = {
   flowStrength: 1.0,
   catmullRom: true,
   compareSplit: false,
-  vlcMode: 'motion'
+  vlcMode: 'motion',
+  disabledSites: []
 };
 
 const SLIDER_KEYS = ['hdrLook', 'exposure', 'contrast', 'saturation', 'shadows', 'sharpness', 'flowStrength'];
 let state = { ...DEFAULTS };
+let activeHost = '';
+let activeTabUrl = '';
+
+function hostFromUrl(url) {
+  if (!url) return '';
+  try {
+    const u = new URL(url);
+    if (u.protocol === 'file:') return 'local-file';
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    return (u.hostname || '').toLowerCase();
+  } catch (_) {
+    return '';
+  }
+}
+
+function isSiteDisabled(host) {
+  return Boolean(host && Array.isArray(state.disabledSites) && state.disabledSites.includes(host));
+}
 
 function formatValue(key, val) {
   const n = Number(val);
@@ -58,8 +77,26 @@ function formatValue(key, val) {
   return n.toFixed(2);
 }
 
+function renderSiteBar() {
+  const bar = document.getElementById('siteBar');
+  const hostEl = document.getElementById('siteHost');
+  const btn = document.getElementById('siteToggleBtn');
+  if (!bar || !hostEl || !btn) return;
+  if (!activeHost) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  hostEl.textContent = activeHost;
+  hostEl.title = activeHost;
+  const off = isSiteDisabled(activeHost);
+  btn.classList.toggle('site-off', off);
+  btn.textContent = off ? 'Paused on site' : 'Active on site';
+}
+
 function render() {
   document.getElementById('enabled').checked = Boolean(state.enabled);
+  renderSiteBar();
 
   for (const key of SLIDER_KEYS) {
     const input = document.getElementById(key);
@@ -107,8 +144,16 @@ function pollStats() {
   }
   api.tabs.query({ active: true, currentWindow: true }, (tabs) => {
     const tab = tabs && tabs[0];
-    if (!tab || !tab.id || !tab.url || !/youtube\.com/i.test(tab.url)) {
-      statsEl.textContent = 'Open YT';
+    activeTabUrl = (tab && tab.url) || '';
+    activeHost = hostFromUrl(activeTabUrl);
+    renderSiteBar();
+    if (!tab || !tab.id || !activeHost) {
+      statsEl.textContent = 'Open video';
+      statsEl.classList.add('fallback');
+      return;
+    }
+    if (isSiteDisabled(activeHost)) {
+      statsEl.textContent = 'Site paused';
       statsEl.classList.add('fallback');
       return;
     }
@@ -141,6 +186,19 @@ document.getElementById('enabled').addEventListener('change', (e) => {
   save({ enabled: e.target.checked });
   pollStats();
 });
+
+const siteToggleBtn = document.getElementById('siteToggleBtn');
+if (siteToggleBtn) {
+  siteToggleBtn.addEventListener('click', () => {
+    if (!activeHost) return;
+    const list = Array.isArray(state.disabledSites) ? state.disabledSites.slice() : [];
+    const idx = list.indexOf(activeHost);
+    if (idx >= 0) list.splice(idx, 1);
+    else list.push(activeHost);
+    save({ disabledSites: list });
+    pollStats();
+  });
+}
 
 document.querySelectorAll('[data-flow]').forEach((btn) => {
   btn.addEventListener('click', () => {
@@ -215,8 +273,9 @@ document.getElementById('launchVlc').addEventListener('click', () => {
   const statusEl = document.getElementById('vlcStatus');
   api.tabs.query({ active: true, currentWindow: true }, (tabs) => {
     const tab = tabs && tabs[0];
-    if (!tab || !tab.id || !tab.url || !/youtube\.com/i.test(tab.url)) {
-      statusEl.textContent = 'Open a YouTube video tab first.';
+    const host = tab && tab.url ? hostFromUrl(tab.url) : '';
+    if (!tab || !tab.id || !host) {
+      statusEl.textContent = 'Open a video webpage tab first.';
       return;
     }
     api.tabs.sendMessage(
@@ -224,7 +283,7 @@ document.getElementById('launchVlc').addEventListener('click', () => {
       { type: 'VELFLOW_LAUNCH_VLC', mode: state.vlcMode },
       () => {
         if (api.runtime.lastError) {
-          statusEl.textContent = 'Refresh the YouTube tab once, then try again.';
+          statusEl.textContent = 'Refresh the tab once, then try again.';
         } else {
           statusEl.textContent = 'Sent to VLC! (Check browser prompt if shown.)';
         }

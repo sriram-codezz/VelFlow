@@ -836,7 +836,10 @@
         this.stop();
         return false;
       }
-      if (!video) return false;
+      if (!video) {
+        this.stop();
+        return false;
+      }
 
       if (this.video !== video) {
         this.detachVideo();
@@ -864,8 +867,8 @@
       this.active = true;
       this.renderDirty = true;
       this.nextTargetDrawMs = 0;
-      this.syncLayout();
       if (this.canvas) this.canvas.style.display = 'block';
+      this.syncLayout();
       this.startLoops();
       return true;
     }
@@ -932,6 +935,7 @@
         this.resizeObs.disconnect();
         this.resizeObs = null;
       }
+      this.hideCanvas();
       this.video = null;
       this.resetPair();
     }
@@ -968,23 +972,49 @@
 
     syncLayout() {
       if (!this.video || !this.canvas) return;
+      if (this.canvas.style.display === 'none') return;
       const v = this.video;
       const vw = v.offsetWidth || v.clientWidth || 0;
       const vh = v.offsetHeight || v.clientHeight || 0;
-      if (vw < 2 || vh < 2) return;
+      if (vw < 2 || vh < 2) {
+        this.canvas.style.display = 'none';
+        return;
+      }
 
       const parent = v.parentElement;
       if (parent && this.canvas.parentElement !== parent) {
         v.insertAdjacentElement('afterend', this.canvas);
       }
 
+      const vStyle = getComputedStyle(v);
+      this.cachedFit = vStyle.objectFit || 'contain';
+
       const natW = v.videoWidth || vw;
       const natH = v.videoHeight || vh;
       let drawW = vw;
       let drawH = vh;
-      let offsetLeft = v.offsetLeft;
-      let offsetTop = v.offsetTop;
+      let clipPath = '';
 
+      let baseLeft = v.offsetLeft;
+      let baseTop = v.offsetTop;
+      const op = this.canvas.offsetParent;
+      if (!op) {
+        const vRect = v.getBoundingClientRect();
+        this.canvas.style.position = 'fixed';
+        baseLeft = vRect.left;
+        baseTop = vRect.top;
+      } else {
+        this.canvas.style.position = 'absolute';
+        if (v.offsetParent !== op) {
+          const vRect = v.getBoundingClientRect();
+          const opRect = op.getBoundingClientRect();
+          baseLeft = vRect.left - opRect.left - (op.clientLeft || 0) + (op.scrollLeft || 0);
+          baseTop = vRect.top - opRect.top - (op.clientTop || 0) + (op.scrollTop || 0);
+        }
+      }
+
+      let offsetLeft = baseLeft;
+      let offsetTop = baseTop;
       if (natW > 0 && natH > 0) {
         const vidAspect = natW / natH;
         const boxAspect = vw / vh;
@@ -998,14 +1028,29 @@
             drawH = vw / vidAspect;
             offsetTop += (vh - drawH) * 0.5;
           }
+        } else if (this.cachedFit === 'cover') {
+          if (boxAspect > vidAspect) {
+            drawW = vw;
+            drawH = vw / vidAspect;
+            const cropY = (drawH - vh) * 0.5;
+            offsetTop -= cropY;
+            clipPath = `inset(${cropY.toFixed(2)}px 0px)`;
+          } else {
+            drawH = vh;
+            drawW = vh * vidAspect;
+            const cropX = (drawW - vw) * 0.5;
+            offsetLeft -= cropX;
+            clipPath = `inset(0px ${cropX.toFixed(2)}px)`;
+          }
         }
       }
 
-      this.canvas.style.position = 'absolute';
       this.canvas.style.left = `${offsetLeft}px`;
       this.canvas.style.top = `${offsetTop}px`;
       this.canvas.style.width = `${drawW}px`;
       this.canvas.style.height = `${drawH}px`;
+      this.canvas.style.clipPath = clipPath;
+      this.canvas.style.zIndex = vStyle.zIndex && vStyle.zIndex !== 'auto' ? vStyle.zIndex : '0';
       this.canvas.style.pointerEvents = 'none';
 
       // Match actual rendered box cleanly (capped at 1920px wide for rock-solid 120–144 Hz!)

@@ -25,14 +25,19 @@
         </div>
         <div>
           <h1>VelFlow</h1>
-          <p class="tagline">Optical Flow 60–144 fps &amp; HDR Glow</p>
+          <p class="tagline">All-Web Optical Flow &amp; HDR Glow</p>
         </div>
       </div>
-      <label class="switch" title="Enable or disable VelFlow on YouTube (Alt+V)">
+      <label class="switch" title="Enable or disable VelFlow globally (Alt+V)">
         <input type="checkbox" id="enabled">
         <span class="slider"></span>
       </label>
     </header>
+
+    <div class="site-bar" id="siteBar" hidden>
+      <span class="site-host" id="siteHost">—</span>
+      <button type="button" class="site-toggle-btn" id="siteToggleBtn">Active on site</button>
+    </div>
 
     <section class="section flow-box">
       <div class="flow-head">
@@ -139,7 +144,7 @@
         </div>
       </div>
       <button type="button" id="launchVlc" class="vlc-launch-btn">
-        Open Current YouTube Video in VLC
+        Open Current Video in VLC
       </button>
       <p class="hint" id="vlcStatus">Optional: launches video in VLC 60–120 fps.</p>
     </section>

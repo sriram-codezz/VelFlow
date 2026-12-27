@@ -1,9 +1,11 @@
-// VelFlow YouTube integration: WebGL2 Optical Flow engine hook, player bar controls,
-// unified tabbed Flow + Filters panel inside the YouTube button itself,
-// instant responsive event isolation, 1-click "Open in VLC", and Alt+V / Alt+F hotkeys.
+// VelFlow browser integration (YouTube + all HTML5 video websites):
+// WebGL2 Optical Flow engine hook, native YouTube player-bar controls OR
+// auto-hiding floating corner pill on other video sites, unified tabbed Flow + Filters panel,
+// per-site ON/OFF toggle, 1-click "Open in VLC", and Alt+V / Alt+F hotkeys.
 
 (() => {
   const api = typeof browser !== 'undefined' ? browser : chrome;
+  const IS_YOUTUBE = /(^|\.)youtube\.com$/i.test(window.location.hostname || '');
 
   const PRESETS = {
     'hdr-glow':  { hdrLook: 0.45, exposure: 1.03, contrast: 1.08, saturation: 1.16, shadows: 0.14, sharpness: 0.20 },
@@ -21,12 +23,15 @@
     flowStrength: 1.0,
     catmullRom: true,
     compareSplit: false,
-    vlcMode: 'motion'
+    vlcMode: 'motion',
+    disabledSites: []
   };
 
   const FILTER_SLIDERS = ['hdrLook', 'exposure', 'contrast', 'saturation', 'shadows', 'sharpness'];
   const FPS_CYCLE = [0, 60, 90, 120, 144];
   const BLOCKED_EVENTS = ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'dblclick', 'touchstart', 'touchmove', 'touchend', 'wheel', 'contextmenu'];
+  const MIN_GENERIC_W = 160;
+  const MIN_GENERIC_H = 100;
 
   let currentCfg = { ...DEFAULTS };
   let toastTimer = null;
@@ -36,8 +41,10 @@
   let activeTab = 'flow'; // 'flow' | 'filters'
   let lastStats = { active: false, failed: false, reason: '', srcFps: 0, outFps: 0 };
   let lastObsCheck = 0;
+  let checkTimer = null;
+  const corsFailedVideos = new WeakSet();
 
-  // Stylized Vel (spear) SVG icon for the YouTube player bar
+  // Stylized Vel (spear) SVG icon for the player bar / floating dock
   const VEL_SVG = `
     <svg viewBox="0 0 24 24" width="22" height="22" fill="none" xmlns="http://www.w3.org/2000/svg">
       <path d="M12 2L15.2 9.2L12 13.5L8.8 9.2L12 2Z" fill="currentColor"/>
@@ -56,17 +63,42 @@
     </svg>
   `;
 
+  function getSiteHost() {
+    const h = (window.location.hostname || '').toLowerCase();
+    return h || (window.location.protocol === 'file:' ? 'local-file' : '');
+  }
+
+  function isSiteDisabled() {
+    const host = getSiteHost();
+    return Boolean(host && Array.isArray(currentCfg.disabledSites) && currentCfg.disabledSites.includes(host));
+  }
+
+  function isEffectiveEnabled() {
+    return Boolean(currentCfg.enabled) && !isSiteDisabled();
+  }
+
+  function getUiContainer() {
+    if (IS_YOUTUBE) {
+      return document.querySelector('#movie_player') || document.body;
+    }
+    const fs = document.fullscreenElement;
+    if (fs && fs.tagName !== 'VIDEO') return fs;
+    if (fs && fs.parentElement) return fs.parentElement;
+    return document.body || document.documentElement;
+  }
+
   function showToast(text) {
-    const player = document.querySelector('#movie_player') || document.body;
-    if (!player) return;
+    const container = getUiContainer();
+    if (!container) return;
     let el = document.getElementById('velflow-toast');
     if (!el) {
       el = document.createElement('div');
       el.id = 'velflow-toast';
-      player.appendChild(el);
-    } else if (el.parentElement !== player) {
-      player.appendChild(el);
+      container.appendChild(el);
+    } else if (el.parentElement !== container) {
+      container.appendChild(el);
     }
+    el.classList.toggle('velflow-toast-float', !IS_YOUTUBE);
     el.textContent = text;
     el.classList.add('velflow-toast-visible');
     clearTimeout(toastTimer);
@@ -75,12 +107,56 @@
     }, 1800);
   }
 
+  function getFullscreenVideo() {
+    const fs = document.fullscreenElement;
+    if (!fs) return null;
+    if (fs.tagName === 'VIDEO') return fs;
+    return fs.querySelector('video');
+  }
+
+  function getBestGenericVideo() {
+    const videos = document.querySelectorAll('video');
+    if (!videos.length) return null;
+    const fsVideo = getFullscreenVideo();
+    const viewW = window.innerWidth || document.documentElement.clientWidth || 0;
+    const viewH = window.innerHeight || document.documentElement.clientHeight || 0;
+
+    let best = null;
+    let bestScore = -1;
+    for (const v of videos) {
+      if (!v.isConnected) continue;
+      if (v.readyState === 0 && !v.currentSrc && !v.src && !v.srcObject) continue;
+      const rect = v.getBoundingClientRect();
+      const isFs = v === fsVideo;
+      if (!isFs && (rect.width < MIN_GENERIC_W || rect.height < MIN_GENERIC_H)) continue;
+
+      const visW = Math.max(0, Math.min(rect.right, viewW) - Math.max(rect.left, 0));
+      const visH = Math.max(0, Math.min(rect.bottom, viewH) - Math.max(rect.top, 0));
+      const visArea = visW * visH;
+      if (!isFs && visArea <= 0 && v.paused) continue;
+
+      let score = visArea + Math.min(rect.width * rect.height, 1e6) * 0.05;
+      if (isFs) score += 1e12;
+      if (!v.paused && !v.ended) score += 1e9;
+      if (!v.muted) score += 1e7;
+      if (v.controls) score += 1e6;
+      if (score > bestScore) {
+        bestScore = score;
+        best = v;
+      }
+    }
+    return best;
+  }
+
   function getActiveVideo() {
-    return (
-      document.querySelector('video.html5-main-video') ||
-      document.querySelector('ytd-reel-video-renderer[is-active] video') ||
-      document.querySelector('video')
-    );
+    if (IS_YOUTUBE) {
+      return (
+        document.querySelector('video.html5-main-video') ||
+        document.querySelector('ytd-reel-video-renderer[is-active] video') ||
+        document.querySelector('video')
+      );
+    }
+    return getBestGenericVideo();
   }
 
   function formatFpsShort(fps) {
@@ -180,12 +256,28 @@
 
   function onOpticalStats(stats) {
     lastStats = stats || lastStats;
+    if (lastStats.failed && isEffectiveEnabled()) {
+      const eng = window.__velflowOptical && window.__velflowOptical.getInstance();
+      const v = eng ? eng.video : null;
+      if (!IS_YOUTUBE && v && /CORS/i.test(lastStats.reason || '')) {
+        corsFailedVideos.add(v);
+      }
+      if (window.__velflowShader) {
+        const shaderOpts = IS_YOUTUBE ? { handledByWebGL: false } : { handledByWebGL: false, video: v || getActiveVideo() };
+        window.__velflowShader.apply(currentCfg, shaderOpts);
+      }
+    }
     syncTelemetry();
   }
 
   function syncTelemetry() {
     const badge = document.getElementById('vf-telemetry');
     if (!badge) return;
+    if (isSiteDisabled()) {
+      badge.textContent = 'Site Paused';
+      badge.classList.add('vf-fallback');
+      return;
+    }
     if (!currentCfg.enabled || currentCfg.flowMode === 'off') {
       badge.textContent = 'Flow OFF';
       badge.classList.add('vf-fallback');
@@ -208,10 +300,27 @@
     }
   }
 
+  function toggleSiteDisabled() {
+    const host = getSiteHost();
+    if (!host) return;
+    const list = Array.isArray(currentCfg.disabledSites) ? currentCfg.disabledSites.slice() : [];
+    const idx = list.indexOf(host);
+    let paused = false;
+    if (idx >= 0) {
+      list.splice(idx, 1);
+    } else {
+      list.push(host);
+      paused = true;
+    }
+    savePatch({ disabledSites: list });
+    showToast(paused ? `VelFlow paused on ${host}` : `VelFlow enabled on ${host}`);
+  }
+
   function syncPanel() {
     const panel = document.getElementById('velflow-frame-panel');
     if (!panel) return;
     panel.classList.toggle('velflow-panel-open', panelOpen);
+    panel.classList.toggle('velflow-panel-float', !IS_YOUTUBE);
 
     // Master power pill
     const powerBtn = panel.querySelector('#vf-power');
@@ -219,6 +328,17 @@
       const on = Boolean(currentCfg.enabled);
       powerBtn.classList.toggle('active', on);
       powerBtn.textContent = on ? 'ON' : 'OFF';
+    }
+
+    // Per-site toggle row
+    const siteHostEl = panel.querySelector('#vf-site-host');
+    const siteBtn = panel.querySelector('#vf-site-toggle');
+    const host = getSiteHost();
+    if (siteHostEl) siteHostEl.textContent = host || 'this site';
+    if (siteBtn) {
+      const siteOff = isSiteDisabled();
+      siteBtn.classList.toggle('vf-site-off', siteOff);
+      siteBtn.textContent = siteOff ? 'Resume site' : 'Active on site';
     }
 
     // Tabs
@@ -272,26 +392,34 @@
   }
 
   function syncButtons() {
+    const effOn = isEffectiveEnabled();
+    const dock = document.getElementById('velflow-float-dock');
+    if (dock) {
+      dock.classList.toggle('velflow-dock-open', panelOpen);
+    }
+
     const toggleBtn = document.getElementById('velflow-toggle-btn');
     if (toggleBtn) {
-      toggleBtn.classList.toggle('velflow-active', Boolean(currentCfg.enabled));
+      toggleBtn.classList.toggle('velflow-active', effOn);
       toggleBtn.setAttribute(
         'title',
-        currentCfg.enabled
-          ? `VelFlow ON (${formatPreset(currentCfg.preset)} + ${formatFlowMode(currentCfg.flowMode)}) — Click: toggle | Right-click: Filters | Alt+V`
-          : 'VelFlow OFF — Click or Alt+V to enable | Right-click: Filters'
+        isSiteDisabled()
+          ? `VelFlow paused on ${getSiteHost()} — Open panel to resume`
+          : effOn
+            ? `VelFlow ON (${formatPreset(currentCfg.preset)} + ${formatFlowMode(currentCfg.flowMode)}) — Click: toggle | Right-click: Filters | Alt+V`
+            : 'VelFlow OFF — Click or Alt+V to enable | Right-click: Filters'
       );
     }
 
     const fpsBtn = document.getElementById('velflow-fps-btn');
     if (fpsBtn) {
-      const flowActive = Boolean(currentCfg.enabled) && (currentCfg.flowMode || 'film') !== 'off' && !lastStats.failed;
+      const flowActive = effOn && (currentCfg.flowMode || 'film') !== 'off' && !lastStats.failed;
       fpsBtn.classList.toggle('velflow-active', flowActive);
       fpsBtn.classList.toggle('velflow-open', panelOpen);
       const pill = fpsBtn.querySelector('.velflow-fps-pill');
       if (pill) {
         pill.textContent =
-          !currentCfg.enabled || currentCfg.flowMode === 'off'
+          !effOn || currentCfg.flowMode === 'off'
             ? 'OFF'
             : formatFpsShort(currentCfg.targetFps);
       }
@@ -305,16 +433,18 @@
   }
 
   function ensureFramePanel() {
-    const player = document.querySelector('#movie_player') || document.body;
-    if (!player) return;
+    const container = getUiContainer();
+    if (!container) return;
     let panel = document.getElementById('velflow-frame-panel');
     if (panel) {
-      if (panel.parentElement !== player) player.appendChild(panel);
+      if (panel.parentElement !== container) container.appendChild(panel);
+      panel.classList.toggle('velflow-panel-float', !IS_YOUTUBE);
       return;
     }
 
     panel = document.createElement('div');
     panel.id = 'velflow-frame-panel';
+    panel.classList.toggle('velflow-panel-float', !IS_YOUTUBE);
     panel.innerHTML = `
       <div class="vf-panel-head">
         <span class="vf-panel-title">VelFlow</span>
@@ -410,6 +540,10 @@
 
       <div class="vf-panel-foot">
         <kbd>Alt</kbd>+<kbd>F</kbd> Panel · <kbd>Alt</kbd>+<kbd>V</kbd> Before/After
+        <div class="vf-site-row">
+          <span class="vf-site-host" id="vf-site-host">—</span>
+          <button type="button" class="vf-site-btn" id="vf-site-toggle">Active on site</button>
+        </div>
       </div>
     `;
 
@@ -520,7 +654,13 @@
       showToast('Filters reset to HDR Glow');
     });
 
-    player.appendChild(panel);
+    // Per-site toggle button
+    const siteToggle = panel.querySelector('#vf-site-toggle');
+    if (siteToggle) {
+      siteToggle.addEventListener('click', toggleSiteDisabled);
+    }
+
+    container.appendChild(panel);
     syncPanel();
   }
 
@@ -552,70 +692,125 @@
     showToast(`VelFlow Target: ${formatFpsLabel(next)}`);
   }
 
+  function createActionButtons() {
+    const toggleBtn = document.createElement('button');
+    toggleBtn.id = 'velflow-toggle-btn';
+    toggleBtn.type = 'button';
+    toggleBtn.className = 'ytp-button velflow-ytp-btn';
+    toggleBtn.innerHTML = VEL_SVG;
+    isolateEvents(toggleBtn, false);
+    toggleBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (isSiteDisabled()) {
+        toggleSiteDisabled();
+        return;
+      }
+      const next = !currentCfg.enabled;
+      savePatch({ enabled: next });
+      showToast(
+        next
+          ? `VelFlow: ${formatPreset(currentCfg.preset)} + ${formatFlowMode(currentCfg.flowMode)} ON`
+          : 'VelFlow: Original (OFF)'
+      );
+    });
+    toggleBtn.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openPanel('filters');
+    });
+
+    const fpsBtn = document.createElement('button');
+    fpsBtn.id = 'velflow-fps-btn';
+    fpsBtn.type = 'button';
+    fpsBtn.className = 'ytp-button velflow-ytp-btn velflow-fps-btn';
+    fpsBtn.innerHTML = '<span class="velflow-fps-pill">AUTO</span>';
+    isolateEvents(fpsBtn, false);
+    fpsBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggleFramePanel();
+    });
+    fpsBtn.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      cycleTargetFps();
+    });
+
+    const vlcBtn = document.createElement('button');
+    vlcBtn.id = 'velflow-vlc-btn';
+    vlcBtn.type = 'button';
+    vlcBtn.className = 'ytp-button velflow-ytp-btn velflow-vlc-btn';
+    vlcBtn.setAttribute('title', 'Open in VLC with VelFlow Smooth Motion (60–240 fps)');
+    vlcBtn.innerHTML = VLC_SVG;
+    isolateEvents(vlcBtn, false);
+    vlcBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      launchInVlc();
+    });
+
+    return { toggleBtn, fpsBtn, vlcBtn };
+  }
+
+  function injectFloatDock(hasVideo) {
+    const existing = document.getElementById('velflow-float-dock');
+    const tinyFrame = (window.innerWidth || 0) < 180 || (window.innerHeight || 0) < 120;
+    if ((!hasVideo && !panelOpen) || tinyFrame) {
+      if (existing) existing.style.display = 'none';
+      if (panelOpen && !hasVideo) {
+        panelOpen = false;
+        syncPanel();
+      }
+      return;
+    }
+
+    const container = getUiContainer();
+    if (!container) return;
+
+    let dock = existing;
+    if (!dock) {
+      dock = document.createElement('div');
+      dock.id = 'velflow-float-dock';
+      isolateEvents(dock, true);
+      const { toggleBtn, fpsBtn, vlcBtn } = createActionButtons();
+      dock.appendChild(toggleBtn);
+      dock.appendChild(fpsBtn);
+      dock.appendChild(vlcBtn);
+      container.appendChild(dock);
+    } else if (dock.parentElement !== container) {
+      container.appendChild(dock);
+    }
+    dock.style.display = '';
+    ensureFramePanel();
+    syncButtons();
+  }
+
   function injectControls() {
+    if (!IS_YOUTUBE) {
+      injectFloatDock(Boolean(getBestGenericVideo()));
+      return;
+    }
+
     const controls = document.querySelector('.ytp-right-controls');
     if (!controls) return;
 
     if (!document.getElementById('velflow-toggle-btn')) {
-      const btn = document.createElement('button');
-      btn.id = 'velflow-toggle-btn';
-      btn.type = 'button';
-      btn.className = 'ytp-button velflow-ytp-btn';
-      btn.innerHTML = VEL_SVG;
-      isolateEvents(btn, false);
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const next = !currentCfg.enabled;
-        savePatch({ enabled: next });
-        showToast(
-          next
-            ? `VelFlow: ${formatPreset(currentCfg.preset)} + ${formatFlowMode(currentCfg.flowMode)} ON`
-            : 'VelFlow: Original (OFF)'
-        );
-      });
-      // Right-click Vel icon opens panel directly on HDR Filters tab
-      btn.addEventListener('contextmenu', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        openPanel('filters');
-      });
-      controls.insertBefore(btn, controls.firstChild);
-    }
-
-    if (!document.getElementById('velflow-fps-btn')) {
-      const fpsBtn = document.createElement('button');
-      fpsBtn.id = 'velflow-fps-btn';
-      fpsBtn.type = 'button';
-      fpsBtn.className = 'ytp-button velflow-ytp-btn velflow-fps-btn';
-      fpsBtn.innerHTML = '<span class="velflow-fps-pill">AUTO</span>';
-      isolateEvents(fpsBtn, false);
-      fpsBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        toggleFramePanel();
-      });
-      fpsBtn.addEventListener('contextmenu', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        cycleTargetFps();
-      });
-      const toggleBtn = document.getElementById('velflow-toggle-btn');
-      controls.insertBefore(fpsBtn, toggleBtn ? toggleBtn.nextSibling : controls.firstChild);
-    }
-
-    if (!document.getElementById('velflow-vlc-btn')) {
-      const vlcBtn = document.createElement('button');
-      vlcBtn.id = 'velflow-vlc-btn';
-      vlcBtn.type = 'button';
-      vlcBtn.className = 'ytp-button velflow-ytp-btn velflow-vlc-btn';
-      vlcBtn.setAttribute('title', 'Open in VLC with VelFlow Smooth Motion (60–120 fps)');
-      vlcBtn.innerHTML = VLC_SVG;
-      isolateEvents(vlcBtn, false);
-      vlcBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        launchInVlc();
-      });
-      const anchor = document.getElementById('velflow-fps-btn') || document.getElementById('velflow-toggle-btn');
-      controls.insertBefore(vlcBtn, anchor ? anchor.nextSibling : controls.firstChild);
+      const { toggleBtn, fpsBtn, vlcBtn } = createActionButtons();
+      controls.insertBefore(toggleBtn, controls.firstChild);
+      controls.insertBefore(fpsBtn, toggleBtn.nextSibling);
+      controls.insertBefore(vlcBtn, fpsBtn.nextSibling);
+    } else {
+      const missingFps = !document.getElementById('velflow-fps-btn');
+      const missingVlc = !document.getElementById('velflow-vlc-btn');
+      if (missingFps || missingVlc) {
+        const { fpsBtn, vlcBtn } = createActionButtons();
+        const toggleBtn = document.getElementById('velflow-toggle-btn');
+        if (missingFps) {
+          controls.insertBefore(fpsBtn, toggleBtn ? toggleBtn.nextSibling : controls.firstChild);
+        }
+        if (missingVlc) {
+          const anchor = document.getElementById('velflow-fps-btn') || toggleBtn;
+          controls.insertBefore(vlcBtn, anchor ? anchor.nextSibling : controls.firstChild);
+        }
+      }
     }
 
     ensureFramePanel();
@@ -624,19 +819,61 @@
 
   function applyAll() {
     const video = getActiveVideo();
+    const effCfg = isEffectiveEnabled() ? currentCfg : { ...currentCfg, enabled: false };
     let handledByWebGL = false;
 
+    const skipWebGL = !IS_YOUTUBE && video && corsFailedVideos.has(video);
     if (window.__velflowOptical) {
       const engine = window.__velflowOptical.getInstance(onOpticalStats);
-      handledByWebGL = engine.updateConfig(currentCfg, video);
-      lastStats = engine.getStatus();
+      if (skipWebGL) {
+        engine.stop();
+        lastStats = {
+          ...engine.getStatus(),
+          active: false,
+          failed: true,
+          reason: 'CORS video fallback'
+        };
+      } else {
+        handledByWebGL = engine.updateConfig(effCfg, video);
+        lastStats = engine.getStatus();
+      }
     }
 
     if (window.__velflowShader) {
-      window.__velflowShader.apply(currentCfg, { handledByWebGL });
+      const shaderOpts = IS_YOUTUBE ? { handledByWebGL } : { handledByWebGL, video };
+      window.__velflowShader.apply(effCfg, shaderOpts);
     }
 
-    syncButtons();
+    if (!IS_YOUTUBE) {
+      injectFloatDock(Boolean(video));
+    } else {
+      syncButtons();
+    }
+  }
+
+  function scheduleCheck() {
+    if (checkTimer) return;
+    checkTimer = setTimeout(() => {
+      checkTimer = null;
+      if (!IS_YOUTUBE) {
+        const v = getBestGenericVideo();
+        injectFloatDock(Boolean(v));
+        const engine = window.__velflowOptical && window.__velflowOptical.getInstance(onOpticalStats);
+        if (!v) {
+          if (engine && engine.video) applyAll();
+          return;
+        }
+        const effCfg = isEffectiveEnabled() ? currentCfg : { ...currentCfg, enabled: false };
+        if (engine && engine.shouldRun(effCfg) && !corsFailedVideos.has(v) && engine.video !== v) {
+          applyAll();
+          return;
+        }
+        if (isEffectiveEnabled() && !v.dataset.velflowApplied) {
+          const flowActive = engine && engine.isActive() && engine.video === v;
+          if (!flowActive) applyAll();
+        }
+      }
+    }, 220);
   }
 
   // Close panel reliably when pressing outside it (pointerdown avoids fighting button click events)
@@ -645,9 +882,10 @@
     const panel = document.getElementById('velflow-frame-panel');
     const fpsBtn = document.getElementById('velflow-fps-btn');
     const toggleBtn = document.getElementById('velflow-toggle-btn');
+    const dock = document.getElementById('velflow-float-dock');
     const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
     const inside = (el) => el && (el.contains(e.target) || path.includes(el));
-    if (inside(panel) || inside(fpsBtn) || inside(toggleBtn)) return;
+    if (inside(panel) || inside(fpsBtn) || inside(toggleBtn) || inside(dock)) return;
     panelOpen = false;
     syncButtons();
   }, true);
@@ -655,6 +893,7 @@
   // Load initial settings
   api.storage.local.get(Object.keys(DEFAULTS), (stored) => {
     currentCfg = { ...DEFAULTS, ...stored };
+    if (!Array.isArray(currentCfg.disabledSites)) currentCfg.disabledSites = [];
     injectControls();
     applyAll();
   });
@@ -699,6 +938,10 @@
 
     if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'v') {
       e.preventDefault();
+      if (isSiteDisabled()) {
+        toggleSiteDisabled();
+        return;
+      }
       const next = !currentCfg.enabled;
       savePatch({ enabled: next });
       showToast(
@@ -712,19 +955,39 @@
     }
   });
 
-  // Keep controls, optical flow canvas, and filter alive across YouTube SPA navigation & DOM updates
-  window.addEventListener('yt-navigate-finish', () => {
-    setTimeout(() => {
+  if (IS_YOUTUBE) {
+    // Keep controls, optical flow canvas, and filter alive across YouTube SPA navigation & DOM updates
+    window.addEventListener('yt-navigate-finish', () => {
+      setTimeout(() => {
+        injectControls();
+        applyAll();
+      }, 250);
+    });
+  } else {
+    document.addEventListener('play', scheduleCheck, true);
+    document.addEventListener('playing', scheduleCheck, true);
+    document.addEventListener('pause', scheduleCheck, true);
+    document.addEventListener('loadedmetadata', scheduleCheck, true);
+    document.addEventListener('fullscreenchange', () => {
       injectControls();
       applyAll();
-    }, 250);
-  });
+    });
+    window.addEventListener('resize', scheduleCheck, { passive: true });
+    window.addEventListener('scroll', scheduleCheck, { passive: true });
+  }
 
-  // Throttled observer keeps YouTube main thread super responsive (zero click lag!)
+  // Throttled observer keeps the main thread responsive across SPAs and dynamic feeds
   const observer = new MutationObserver(() => {
     const now = performance.now();
-    if (now - lastObsCheck < 180) return;
+    if (now - lastObsCheck < (IS_YOUTUBE ? 180 : 250)) return;
     lastObsCheck = now;
+
+    if (!IS_YOUTUBE) {
+      if (document.querySelector('video') || document.getElementById('velflow-float-dock')) {
+        scheduleCheck();
+      }
+      return;
+    }
 
     if (
       (!document.getElementById('velflow-toggle-btn') || !document.getElementById('velflow-fps-btn')) &&
@@ -734,14 +997,15 @@
     }
     const v = getActiveVideo();
     if (!v) return;
+    const effCfg = isEffectiveEnabled() ? currentCfg : { ...currentCfg, enabled: false };
     if (window.__velflowOptical) {
       const engine = window.__velflowOptical.getInstance(onOpticalStats);
-      if (engine.shouldRun(currentCfg) && !engine.failed && engine.video !== v) {
+      if (engine.shouldRun(effCfg) && !engine.failed && engine.video !== v) {
         applyAll();
         return;
       }
     }
-    if (currentCfg.enabled && !v.dataset.velflowApplied) {
+    if (isEffectiveEnabled() && !v.dataset.velflowApplied) {
       const flowActive = window.__velflowOptical && window.__velflowOptical.getInstance().isActive();
       if (!flowActive) applyAll();
     }

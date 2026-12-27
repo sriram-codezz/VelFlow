@@ -467,3 +467,103 @@
   opacity: 1;
   transform: translateY(0);
 }
+
+/* Universal floating controls (non-YouTube HTML5 video sites) */
+#velflow-float-dock {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 2147483646;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 5px;
+  border-radius: 999px;
+  background: rgba(11, 13, 20, 0.84);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(45, 212, 191, 0.36);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.48);
+  opacity: 0.46;
+  transition: opacity 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+#velflow-float-dock:hover,
+#velflow-float-dock.velflow-dock-open,
+#velflow-float-dock:focus-within {
+  opacity: 1;
+  border-color: rgba(45, 212, 191, 0.72);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.62);
+}
+
+#velflow-float-dock .velflow-ytp-btn {
+  background: transparent;
+  border: none;
+  padding: 0;
+  margin: 0;
+  width: 30px !important;
+  height: 30px !important;
+  border-radius: 999px;
+  color: rgba(255, 255, 255, 0.84);
+}
+
+#velflow-float-dock .velflow-fps-btn {
+  width: auto !important;
+  min-width: 44px !important;
+  padding: 0 4px !important;
+}
+
+#velflow-frame-panel.velflow-panel-float {
+  position: fixed;
+  right: 16px;
+  bottom: 58px;
+  z-index: 2147483647;
+  max-height: calc(100vh - 80px);
+}
+
+#velflow-toast.velflow-toast-float {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  z-index: 2147483647;
+}
+
+.vf-site-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 7px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.vf-site-host {
+  font-size: 10px;
+  color: #94a3b8;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 160px;
+}
+
+.vf-site-btn {
+  border: 1px solid rgba(45, 212, 191, 0.42);
+  background: rgba(20, 184, 166, 0.16);
+  color: #5eead4;
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 10px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.vf-site-btn.vf-site-off {
+  border-color: rgba(245, 158, 11, 0.48);
+  background: rgba(245, 158, 11, 0.14);
+  color: #fcd34d;
+}
+

@@ -136,7 +136,18 @@
   function applyToVideos(cfg, opts) {
     const videos = document.querySelectorAll('video');
     const skip = Boolean(opts && opts.handledByWebGL);
+    const targetVideo = opts && opts.video ? opts.video : null;
     if (!cfg.enabled || skip) {
+      videos.forEach((v) => {
+        if (v.dataset.velflowApplied) {
+          v.style.filter = '';
+          delete v.dataset.velflowApplied;
+        }
+      });
+      return;
+    }
+
+    if (opts && Object.prototype.hasOwnProperty.call(opts, 'video') && !targetVideo) {
       videos.forEach((v) => {
         if (v.dataset.velflowApplied) {
           v.style.filter = '';
@@ -148,6 +159,13 @@
 
     updateFilter(cfg);
     videos.forEach((v) => {
+      if (targetVideo && v !== targetVideo) {
+        if (v.dataset.velflowApplied) {
+          v.style.filter = '';
+          delete v.dataset.velflowApplied;
+        }
+        return;
+      }
       if (v.style.filter !== `url("#${FILTER_ID}")` && v.style.filter !== `url(#${FILTER_ID})`) {
         v.style.filter = `url(#${FILTER_ID})`;
       }

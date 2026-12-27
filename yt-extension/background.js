@@ -13,7 +13,8 @@ const VELFLOW_DEFAULTS = {
   flowStrength: 1.0,
   catmullRom: true,
   compareSplit: false,
-  vlcMode: 'motion'
+  vlcMode: 'motion',
+  disabledSites: []
 };
 
 const api = typeof browser !== 'undefined' ? browser : chrome;

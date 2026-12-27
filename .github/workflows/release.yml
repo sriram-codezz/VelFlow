@@ -305,9 +305,15 @@ jobs:
               - **v2.3 optical flow pipeline:** anti-aliased pyramid downsample, edge-preserving joint bilateral flow polish + `3×3` error dilation (`bilateral.comp`), confetti-free warp with static overlay lock, block-level scene-cut detection, and `--smooth-strength`.
               - **GPU-aware backend & sharpening:** runtime NVIDIA `VK_NV_optical_flow` hardware flow (`nvflow.comp`), optional runtime loader for user-supplied **NVIDIA `NvOFFRUC`** (8-bit SDR only, via `--smooth-backend nvfruc` / `--smooth-nvfruc-dir`), FidelityFX RCAS-style clamped adaptive sharpening (`--smooth-upscale`, `--smooth-sharpness`), and automatic fallback to VelFlow v2.3 compute shaders.
 
-            ### 2. YouTube Browser Extension (WebGL2 Optical Flow + Frame Adjustment + HDR Glow)
-            - Download **`velflow-yt-extension.zip`**, extract it, open `chrome://extensions` (or `edge://extensions` / `brave://extensions`), enable **Developer mode**, and click **Load unpacked**.
-            - **New in v2.3.0 (YouTube):** `1×1` scene-cut pass, 3-slot held-frame bridging, confetti-free warp, and refined `120/144 Hz` pacing — plus the unified `Optical Flow` + `HDR Filters` panel right inside the YouTube player bar button (`Alt+F`).
+            ### 2. All-Web Browser Extension (WebGL2 Optical Flow + HDR Glow — Every HTML5 Video Site)
+            - Download **`velflow-yt-extension.zip`**, extract it, open `chrome://extensions` (or `edge://extensions` / `brave://extensions`), enable **Developer mode**, and click **Load unpacked** (pick the `extension` folder).
+            - **New in v2.4.0:**
+              - **Works across all websites with HTML5 `<video>` (ON by default)** — including embedded iframes (`all_frames: true`). Non-video pages stay completely untouched.
+              - **Auto-hiding floating corner pill** (`Vel / FPS / VLC`) on non-YouTube video sites; YouTube keeps its native inline player-bar buttons.
+              - **Per-site pause/resume toggle** right in the panel footer and toolbar popup (**Active on site** / **Paused on site**), plus all-web live stats & `Open Current Video in VLC`.
+              - **Layout & fallback hardening:** `position: static` parent offset handling, `object-fit: cover` `clip-path` cropping, `z-index` sync, `srcObject` stream detection, pause→resume layout fix, and immediate SVG shader fallback on cross-origin/CORS videos.
+              - *(Note: cross-origin streams without CORS headers drop to SVG HDR/color/sharpening; DRM-protected streams like Netflix/Prime/Disney+ block WebGL frame reads.)*
+            - **Included from v2.3.0:** `1×1` scene-cut pass, 3-slot held-frame bridging, confetti-free warp, and refined `120/144 Hz` pacing — plus the unified `Optical Flow` + `HDR Filters` panel (`Alt+F`).
             - Toggle live **Optical Flow + HDR Glow** with **`Alt+V`**, right-click the **Vel icon** to open **HDR Filters**, right-click the **FPS pill** to cycle Target FPS, or click the **VLC icon** to open the video in VLC with GPU motion smoothing.
 
             ### Checksums
