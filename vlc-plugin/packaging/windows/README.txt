@@ -16,6 +16,7 @@ Option 2 — Portable (No Install):
   Drag and drop any video file onto play.bat.
 
 Settings inside VLC:
-  Tools -> Preferences -> Show settings: All -> Video -> Filters -> VelFlow
+  Control panel: View -> VelFlow
+  Advanced: Tools -> Preferences -> Show settings: All -> Video -> Filters -> VelFlow
   - For 4K (2160p) motion smoothing on strong GPUs, set
     "Largest video height to smooth" to 2160.

@@ -1,5 +1,6 @@
 #version 450
-// Halves an image, for the motion search pyramid.
+// Anti-aliased 4-tap overlapping tent downsample for the motion search pyramid.
+// Suppresses compression/DCT noise and thin-line aliasing.
 // SPDX-License-Identifier: LGPL-2.1-or-later
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 2) uniform sampler2D src;
@@ -10,6 +11,15 @@ void main()
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(p, imageSize(dst))))
         return;
-    vec2 uv = (vec2(p) * 2.0 + 1.0) / vec2(textureSize(src, 0));
-    imageStore(dst, p, vec4(textureLod(src, uv, 0.0).r));
+    vec2 srcSize = vec2(textureSize(src, 0));
+    vec2 inv = 1.0 / srcSize;
+    vec2 uv = (vec2(p) * 2.0 + 1.0) * inv;
+    vec2 o = inv * 0.75;
+    float y = 0.25 * (
+        textureLod(src, clamp(uv + vec2(-o.x, -o.y), 0.0, 1.0), 0.0).r +
+        textureLod(src, clamp(uv + vec2( o.x, -o.y), 0.0, 1.0), 0.0).r +
+        textureLod(src, clamp(uv + vec2(-o.x,  o.y), 0.0, 1.0), 0.0).r +
+        textureLod(src, clamp(uv + vec2( o.x,  o.y), 0.0, 1.0), 0.0).r
+    );
+    imageStore(dst, p, vec4(y));
 }

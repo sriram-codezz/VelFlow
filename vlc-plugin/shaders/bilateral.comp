@@ -1,0 +1,78 @@
+#version 450
+// Compact 3x3 edge-preserving joint bilateral flow polish + 3x3 peak error dilation.
+// Keeps interiors silky-smooth while preserving sharp motion boundaries and switching
+// anime mouth-flap/blink regions uniformly with zero confetti.
+// SPDX-License-Identifier: LGPL-2.1-or-later
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 2) uniform sampler2D src;       // raw projected field (8x8 blocks)
+layout(binding = 3) uniform sampler2D guidePrev; // half-size previous luma
+layout(binding = 4) uniform sampler2D guideCur;  // half-size current luma
+layout(binding = 8) uniform writeonly image2D dst;
+layout(push_constant) uniform PC {
+    float t;
+    int drawn;
+} pc;
+
+void main()
+{
+    ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(dst);
+    if (any(greaterThanEqual(g, sz)))
+        return;
+
+    ivec2 top = textureSize(src, 0) - 1;
+    vec2 gTexel = 0.5 / vec2(textureSize(guidePrev, 0));
+    vec2 center = vec2(g) * 8.0 + 4.0;
+
+    vec4 cRaw = texelFetch(src, clamp(g, ivec2(0), top), 0);
+    vec2 cV = cRaw.xy;
+    float cErr = cRaw.z;
+    float cOcc = cRaw.w;
+    float cLuma = mix(
+        textureLod(guidePrev, (center - pc.t * cV) * gTexel, 0.0).r,
+        textureLod(guideCur,  (center + (1.0 - pc.t) * cV) * gTexel, 0.0).r,
+        pc.t
+    );
+
+    vec2 sumV = vec2(0.0);
+    float sumOcc = 0.0;
+    float sumW = 0.0;
+    float peakErr = cErr;
+
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            ivec2 ng = clamp(g + ivec2(dx, dy), ivec2(0), top);
+            vec4 nRaw = texelFetch(src, ng, 0);
+            vec2 nV = nRaw.xy;
+            float nErr = nRaw.z;
+            float nOcc = nRaw.w;
+            vec2 nCenter = vec2(ng) * 8.0 + 4.0;
+            float nLuma = mix(
+                textureLod(guidePrev, (nCenter - pc.t * nV) * gTexel, 0.0).r,
+                textureLod(guideCur,  (nCenter + (1.0 - pc.t) * nV) * gTexel, 0.0).r,
+                pc.t
+            );
+
+            float dist2 = float(dx * dx + dy * dy);
+            float wSpace = exp(-dist2 * 0.5);
+            float wLuma = exp(-abs(nLuma - cLuma) * 16.0);
+            float wVec = exp(-distance(nV, cV) * 0.35);
+            float wConf = exp(-nErr * 16.0) + 0.04;
+
+            float w = wSpace * wLuma * wVec * wConf;
+            sumV += nV * w;
+            sumOcc += nOcc * w;
+            sumW += w;
+
+            // Dilate peak error so whole flapping mouth/blink regions switch together
+            peakErr = max(peakErr, nErr);
+        }
+    }
+
+    if (sumW > 1e-6) {
+        cV = sumV / sumW;
+        cOcc = sumOcc / sumW;
+    }
+    float outErr = pc.drawn != 0 ? max(cErr, peakErr) : max(cErr, peakErr * 0.65);
+    imageStore(dst, g, vec4(cV, outErr, cOcc));
+}

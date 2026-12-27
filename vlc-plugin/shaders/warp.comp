@@ -1,5 +1,8 @@
 #version 450
 // Renders one output picture into a buffer, four pixels per invocation.
+// v2.3: eliminates per-pixel exp(-24*d) confetti shredding, locks static subtitles/logos,
+//       adds never-worse-than-static invariant, clean flow-strength fade, and
+//       AMD FidelityFX RCAS-style clamped adaptive sharpening (zero haloing).
 // SPDX-License-Identifier: LGPL-2.1-or-later
 layout(local_size_x = 16, local_size_y = 8) in;
 layout(binding = 1, std430) writeonly buffer Out { uint data[]; };
@@ -22,11 +25,11 @@ layout(push_constant) uniform PC {
     int copy;         // output the current picture as it is
     int fast;         // skip the sharper filter
     int drawn;        // animation: never mix two different drawings
+    float blend;      // 0 = full optical flow, 1 = nearest native frame
+    float sharpness;  // 0 = off, up to 1.0 (RCAS-clamped adaptive sharpening)
 } pc;
 
 vec2 px, cpx;         // size of a luma and chroma pixel
-// Motion of the four nearest blocks. Pixels are rendered in runs that never
-// cross into another block, so this is loaded once per run.
 vec4 m[4];
 bool agree, still;
 float worst;
@@ -45,7 +48,7 @@ void loadMotion(ivec2 at)
     vec4 lo = min(min(m[0], m[1]), min(m[2], m[3]));
     vec4 hi = max(max(m[0], m[1]), max(m[2], m[3]));
     worst = hi.z;
-    agree = all(lessThan(hi.xy - lo.xy, vec2(1.0))) && worst < 0.03;
+    agree = all(lessThan(hi.xy - lo.xy, vec2(1.0))) && worst < 0.035;
     still = lo.xy == vec2(0.0) && hi.xy == vec2(0.0);
 }
 
@@ -67,67 +70,143 @@ vec4 sharp(sampler2D tex, vec2 p, vec2 px)
     return s / (w12.x * w12.y + w12.x * (w0.y + w3.y) + w12.y * (w0.x + w3.x));
 }
 
+// Motion-aligned AMD FidelityFX RCAS-style adaptive luma sharpening (zero ringing)
+float rcasSample(sampler2D tex, vec2 p, float amt)
+{
+    float e = textureLod(tex, p * px, 0.0).r;
+    if (amt <= 0.005)
+        return e;
+    float b = textureLod(tex, (p + vec2( 0.0, -1.0)) * px, 0.0).r;
+    float d = textureLod(tex, (p + vec2(-1.0,  0.0)) * px, 0.0).r;
+    float f = textureLod(tex, (p + vec2( 1.0,  0.0)) * px, 0.0).r;
+    float h = textureLod(tex, (p + vec2( 0.0,  1.0)) * px, 0.0).r;
+    float mn = min(e, min(min(b, d), min(f, h)));
+    float mx = max(e, max(max(b, d), max(f, h)));
+    // Local contrast headroom (stops haloing/clipping near black/white edges)
+    float headroom = min(mn, 1.0 - mx) / max(mx, 1e-4);
+    float w = -sqrt(clamp(headroom, 0.0, 1.0)) * (amt * 0.22);
+    float outY = (e + w * (b + d + f + h)) / (1.0 + 4.0 * w);
+    return clamp(outY, mn, mx);
+}
+
+vec4 sampleLuma(sampler2D tex, vec2 p)
+{
+    if (pc.fast != 0)
+        return vec4(rcasSample(tex, p, pc.sharpness));
+    vec4 cr = sharp(tex, p, px);
+    if (pc.sharpness <= 0.005)
+        return cr;
+    float lin = textureLod(tex, p * px, 0.0).r;
+    float rc = rcasSample(tex, p, pc.sharpness);
+    return vec4(clamp(cr.r + (rc - lin), 0.0, 1.0));
+}
+
+vec4 samplePlane(sampler2D texY, sampler2D texUV, ivec2 at, vec2 p)
+{
+    if (pc.chroma != 0)
+        return texelFetch(texUV, at, 0);
+    if (pc.sharpness <= 0.005)
+        return texelFetch(texY, at, 0);
+    return vec4(rcasSample(texY, p, pc.sharpness));
+}
+
 vec4 render(ivec2 at)
 {
     at = min(at, pc.size - 1);
-    if (pc.copy != 0)
-        return pc.chroma != 0 ? texelFetch(curUV, at, 0) : texelFetch(curY, at, 0);
-
     vec2 p = position(at);
+    if (pc.copy != 0)
+        return samplePlane(curY, curUV, at, p);
+
+    float t = pc.t;
+    vec4 staticA = pc.chroma != 0 ? texelFetch(prevUV, at, 0) : texelFetch(prevY, at, 0);
+    vec4 staticB = pc.chroma != 0 ? texelFetch(curUV, at, 0)  : texelFetch(curY, at, 0);
+    float yStaticA = pc.chroma != 0 ? textureLod(prevY, p * px, 0.0).r : staticA.r;
+    float yStaticB = pc.chroma != 0 ? textureLod(curY,  p * px, 0.0).r : staticB.r;
+    float staticD = abs(yStaticA - yStaticB);
+
+    float crispS = pc.drawn != 0 ? step(0.5, t) : smoothstep(0.42, 0.58, t);
+    vec4 crispNative = crispS <= 0.001 ? samplePlane(prevY, prevUV, at, p)
+                     : crispS >= 0.999 ? samplePlane(curY, curUV, at, p)
+                     : mix(samplePlane(prevY, prevUV, at, p),
+                           samplePlane(curY, curUV, at, p), crispS);
+
+    if (agree && still) {
+        return pc.drawn != 0
+             ? (t < 0.5 ? samplePlane(prevY, prevUV, at, p) : samplePlane(curY, curUV, at, p))
+             : mix(samplePlane(prevY, prevUV, at, p), samplePlane(curY, curUV, at, p), t);
+    }
+
     vec2 fr = fract((p - 4.0) / 8.0);
     vec4 warped;
     float error;
-    if (agree && still) {
-        return pc.chroma != 0 ? mix(texelFetch(prevUV, at, 0), texelFetch(curUV, at, 0), pc.t)
-                              : mix(texelFetch(prevY, at, 0), texelFetch(curY, at, 0), pc.t);
-    } else if (agree) {
-        // Most of the picture: neighbours agree, so one smooth vector will do
-        vec2 v = mix(mix(m[0].xy, m[1].xy, fr.x), mix(m[2].xy, m[3].xy, fr.x), fr.y);
-        vec2 a = p - pc.t * v, b = p + (1.0 - pc.t) * v;
+    float occ;
+    vec2 v;
+
+    if (agree) {
+        v = mix(mix(m[0].xy, m[1].xy, fr.x), mix(m[2].xy, m[3].xy, fr.x), fr.y);
+        occ = mix(mix(m[0].w, m[1].w, fr.x), mix(m[2].w, m[3].w, fr.x), fr.y);
         error = worst;
-        if (pc.chroma != 0)
-            warped = mix(textureLod(prevUV, a * cpx, 0.0), textureLod(curUV, b * cpx, 0.0), pc.t);
-        else if (pc.fast != 0)
-            warped = mix(textureLod(prevY, a * px, 0.0), textureLod(curY, b * px, 0.0), pc.t);
-        else
-            warped = mix(sharp(prevY, a, px), sharp(curY, b, px), pc.t);
     } else {
-        // Motion edge: blend the predictions of the four nearest blocks,
-        // favouring those for which both pictures agree on this pixel
-        vec4 sum = vec4(0.0);
-        float total = 0.0;
-        error = 0.0;
+        // Clean spatial confidence weighting — zero per-pixel exp(-24*d) confetti tearing!
+        vec2 sumV = vec2(0.0);
+        float sumO = 0.0, sumE = 0.0, sumW = 0.0;
         for (int i = 0; i < 4; i++) {
             vec2 w2 = mix(1.0 - fr, fr, vec2(i & 1, i >> 1));
-            vec2 a = p - pc.t * m[i].xy, b = p + (1.0 - pc.t) * m[i].xy;
-            float ya = textureLod(prevY, a * px, 0.0).r;
-            float yb = textureLod(curY, b * px, 0.0).r;
-            float d = abs(ya - yb);
-            // Where they disagree, trust the one that shows this area
-            float side = clamp(pc.t + m[i].w * 0.5, 0.0, 1.0);
-            float s = mix(pc.t, side, smoothstep(0.02, 0.10, d));
-            vec4 c = pc.chroma != 0
-                   ? mix(textureLod(prevUV, a * cpx, 0.0), textureLod(curUV, b * cpx, 0.0), s)
-                   : vec4(mix(ya, yb, s));
-            float w = w2.x * w2.y * (exp(-24.0 * d) + 1e-3) + 1e-6;
-            sum += c * w;
-            error += m[i].z * w;
-            total += w;
+            float w = w2.x * w2.y * (exp(-12.0 * m[i].z) + 0.02) + 1e-6;
+            sumV += m[i].xy * w;
+            sumO += m[i].w * w;
+            sumE += m[i].z * w;
+            sumW += w;
         }
-        warped = sum / total;
-        error /= total;
+        v = sumV / sumW;
+        occ = sumO / sumW;
+        error = sumE / sumW;
     }
 
-    // Unreliable motion: a plain blend looks better than a wrong warp
-    float bad = pc.drawn != 0 ? smoothstep(0.07, 0.10, error)
-                              : smoothstep(0.06, 0.14, error);
-    if (bad > 0.0) {
-        // In a drawing, two overlaid outlines look worse than a step
-        float s = pc.drawn != 0 ? step(0.5, pc.t) : pc.t;
-        vec4 plain = pc.chroma != 0
-                   ? mix(textureLod(prevUV, p * cpx, 0.0), textureLod(curUV, p * cpx, 0.0), s)
-                   : mix(textureLod(prevY, p * px, 0.0), textureLod(curY, p * px, 0.0), s);
-        warped = mix(warped, plain, bad);
+    // Dilated spatial error check: switch entire mouth-flap/blink regions cleanly
+    float errLo = pc.drawn != 0 ? 0.022 : 0.065;
+    float errHi = pc.drawn != 0 ? 0.042 : 0.135;
+    float errBad = smoothstep(errLo, errHi, error);
+    if (errBad >= 0.999)
+        return crispNative;
+
+    // Static overlay / subtitle / watermark lock
+    if (staticD < 0.045) {
+        vec4 locked = pc.drawn != 0
+                    ? (t < 0.5 ? samplePlane(prevY, prevUV, at, p) : samplePlane(curY, curUV, at, p))
+                    : mix(samplePlane(prevY, prevUV, at, p), samplePlane(curY, curUV, at, p), t);
+        return errBad > 0.001 ? mix(locked, crispNative, errBad) : locked;
+    }
+
+    vec2 a = p - t * v, b = p + (1.0 - t) * v;
+    float ya = textureLod(prevY, a * px, 0.0).r;
+    float yb = textureLod(curY,  b * px, 0.0).r;
+    float warpD = abs(ya - yb);
+
+    // Never-worse-than-static invariant: never warp if it disagrees more than standing still
+    float accept = pc.drawn != 0 ? staticD * 0.55 : staticD + 0.015;
+    if (warpD > accept)
+        return crispNative;
+
+    vec4 colA = pc.chroma != 0 ? textureLod(prevUV, a * cpx, 0.0) : sampleLuma(prevY, a);
+    vec4 colB = pc.chroma != 0 ? textureLod(curUV,  b * cpx, 0.0) : sampleLuma(curY,  b);
+
+    // Occlusion-aware side selection prevents double-image halos along moving edges
+    float side = clamp(t + occ * 1.1, 0.0, 1.0);
+    float occGate = smoothstep(0.025, 0.10, warpD) * smoothstep(0.18, 0.45, abs(occ));
+    float s = mix(t, side, occGate);
+    warped = mix(colA, colB, s);
+
+    float pixBad = pc.drawn != 0
+                 ? smoothstep(0.18, 0.30, warpD)
+                 : smoothstep(0.22, 0.38, warpD);
+    float bad = max(errBad, pixBad);
+    if (bad > 0.001)
+        warped = mix(warped, crispNative, bad);
+
+    if (pc.blend > 0.001) {
+        vec4 nearest = t < 0.5 ? samplePlane(prevY, prevUV, at, p) : samplePlane(curY, curUV, at, p);
+        warped = mix(warped, nearest, clamp(pc.blend, 0.0, 1.0));
     }
     return warped;
 }

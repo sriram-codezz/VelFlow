@@ -1,0 +1,23 @@
+#version 450
+// Converts NVIDIA Optical Flow Accelerator (VK_NV_optical_flow) S10.5 fixed-point
+// R16G16_SINT flow vectors into VelFlow's normalized R16G16B16A16_SFLOAT motion field.
+// SPDX-License-Identifier: LGPL-2.1-or-later
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 2) uniform isampler2D ofaFlow;
+layout(binding = 8) uniform writeonly image2D dst;
+
+layout(push_constant) uniform PC {
+    float scale; // converts S10.5 raw sample to full-size pixels (e.g. 2.0 / 32.0 = 0.0625)
+} pc;
+
+void main()
+{
+    ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(g, imageSize(dst))))
+        return;
+    ivec2 top = textureSize(ofaFlow, 0) - 1;
+    ivec2 raw = texelFetch(ofaFlow, clamp(g, ivec2(0), top), 0).rg;
+    vec2 mv = vec2(raw) * pc.scale;
+    // Hardware OFA vectors carry low base error; project.comp validates exact patch SAD
+    imageStore(dst, g, vec4(mv, 0.012, 0.0));
+}

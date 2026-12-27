@@ -72,6 +72,8 @@ jobs:
           test -f vlc-plugin/build/plugins/libvelflow_plugin.so
           test -x vlc-plugin/build/color
           test -x vlc-plugin/build/quality
+          test -f vlc-plugin/lua/extensions/velflow.lua
+          if command -v luac >/dev/null 2>&1; then luac -p vlc-plugin/lua/extensions/velflow.lua; fi
           file vlc-plugin/build/plugins/libvelflow_plugin.so | grep -q 'x86-64'
           find vlc-plugin/packaging -type f \( -name '*.sh' -o -name '*.command' \) -print -exec sh -n {} +
 

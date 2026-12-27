@@ -4,6 +4,7 @@ setlocal EnableExtensions
 set "HERE=%~dp0"
 set "SELF_PATH=%~f0"
 set "DLL=%HERE%libvelflow_plugin.dll"
+set "LUA_SRC=%HERE%velflow.lua"
 
 set "NO_PAUSE=0"
 if "%SMOOTH_NO_PAUSE%"=="1" set "NO_PAUSE=1"
@@ -102,6 +103,16 @@ if errorlevel 1 (
     exit /b 1
 )
 
+if exist "%LUA_SRC%" (
+    if not exist "%VLC_DIR%\lua\extensions" mkdir "%VLC_DIR%\lua\extensions" >nul 2>&1
+    copy /Y "%LUA_SRC%" "%VLC_DIR%\lua\extensions\velflow.lua" >nul
+    if errorlevel 1 (
+        echo [WARN] Failed to copy velflow.lua into "%VLC_DIR%\lua\extensions\".
+    ) else (
+        echo Installed VelFlow UI panel: View -^> VelFlow
+    )
+)
+
 if exist "%VLC_DIR%\vlc-cache-gen.exe" (
     echo Updating VLC plugin cache...
     "%VLC_DIR%\vlc-cache-gen.exe" "%VLC_DIR%\plugins" >nul 2>&1
@@ -163,7 +174,8 @@ if exist "%HERE%velflow-open.ps1" (
 echo.
 echo [DONE] VelFlow is installed and enabled!
 echo Just open any video in VLC normally, or click "Open in VLC" in the VelFlow YouTube extension.
-echo To customize settings in VLC: Tools -^> Preferences -^> Show settings: All -^> Video -^> Filters -^> VelFlow
+echo Open the VelFlow panel in VLC: View -^> VelFlow
+echo Advanced settings: Tools -^> Preferences -^> Show settings: All -^> Video -^> Filters -^> VelFlow
 echo.
 call :maybe_pause
 exit /b 0

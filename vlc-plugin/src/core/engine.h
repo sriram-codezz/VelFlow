@@ -11,6 +11,9 @@
 
 enum engine_color { COLOR_COPY, COLOR_SDR, COLOR_PQ, COLOR_HLG };
 enum engine_matrix { MATRIX_709, MATRIX_601, MATRIX_2020 };
+enum gpu_backend { BACKEND_AUTO = 0, BACKEND_VENDOR = 1, BACKEND_VELFLOW = 2,
+                   BACKEND_NVFRUC = 3 };
+enum upscale_mode { UPSCALE_OFF = 0, UPSCALE_AUTO = 1, UPSCALE_RCAS = 2 };
 
 struct engine_config
 {
@@ -21,6 +24,12 @@ struct engine_config
     bool full_range;
     bool interpolate;        /* false: colour processing only */
     bool drawn;              /* animation: prefer clean outlines */
+
+    enum gpu_backend   backend;
+    enum upscale_mode  upscale;
+    float flow_blend;        /* 0 = full optical flow, 1 = nearest native frame */
+    float sharpness;         /* 0 = neutral, up to 1.0 (RCAS adaptive sharpening) */
+    const char *nvfruc_dir;  /* optional folder containing libNvOFFRUC.so / NvOFFRUC.dll */
 
     enum engine_color  color;
     enum engine_matrix src_matrix, dst_matrix;
@@ -57,5 +66,6 @@ void engine_set_fast(engine_t *, bool fast);
 /* Duration of the last engine_process(), in milliseconds. */
 double engine_last_ms(const engine_t *);
 const char *engine_device(const engine_t *);
+const char *engine_backend(const engine_t *);
 
 #endif

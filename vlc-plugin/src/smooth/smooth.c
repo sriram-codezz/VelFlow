@@ -19,6 +19,7 @@
 
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -29,6 +30,8 @@ struct pollfd;
 int poll(struct pollfd *, unsigned, int);
 #endif
 #include <vlc_common.h>
+#include <vlc_configuration.h>
+#include <vlc_fs.h>
 #include <vlc_plugin.h>
 #include <vlc_filter.h>
 #include <vlc_codec.h>
@@ -56,6 +59,7 @@ struct filter_sys_t
     analysis_t     *analysis;
     picture_pool_t *pool;     /* fallback when VLC's 4-slot private_pool is full */
     struct engine_config cfg;
+    char           *nvfruc_dir;
     bool            started;  /* the engine is created with the first picture */
 
     bool        interpolate, anime;
@@ -87,6 +91,21 @@ static const char *const motion_names[] = {
     N_("Film and video"), N_("Anime and cartoons"), N_("Off"),
 };
 
+static const char *const backend_values[] = { "auto", "vendor", "nvfruc", "velflow" };
+static const char *const backend_names[] = {
+    N_("Auto (NvOFFRUC if installed, else VK_NV_optical_flow, else VelFlow v2.3)"),
+    N_("Vendor hardware (NvOFFRUC / VK_NV_optical_flow, fallback if unavailable)"),
+    N_("NVIDIA NvOFFRUC SDK (user-supplied NvOFFRUC.dll / libNvOFFRUC.so)"),
+    N_("VelFlow v2.3 compute shaders"),
+};
+
+static const char *const upscale_values[] = { "auto", "rcas", "off" };
+static const char *const upscale_names[] = {
+    N_("Auto (AMD FidelityFX RCAS-style adaptive sharpening)"),
+    N_("RCAS adaptive sharpening"),
+    N_("Off"),
+};
+
 vlc_module_begin()
     set_shortname(N_("VelFlow"))
     set_description(N_("VelFlow — Smooth motion and HDR tuning"))
@@ -103,6 +122,19 @@ vlc_module_begin()
                   "about one frame later, which --audio-desync can match."),
                false)
         change_string_list(motion_values, motion_names)
+    add_string("smooth-backend", "auto", N_("GPU frame-gen backend"),
+               N_("Uses optional NVIDIA NvOFFRUC (8-bit SDR only, user-supplied) "
+                  "or VK_NV_optical_flow hardware when available, and falls back "
+                  "automatically to VelFlow v2.3 compute shaders."), false)
+        change_string_list(backend_values, backend_names)
+    add_string("smooth-nvfruc-dir", "", N_("NvOFFRUC library folder"),
+               N_("Optional folder containing libNvOFFRUC.so / NvOFFRUC.dll and "
+                  "the CUDA 11 runtime. Empty also checks FRUC_LIB_DIR, the plugin "
+                  "folder, and the system library path."), true)
+    add_float_with_range("smooth-strength", 1.0, 0.0, 1.0,
+                         N_("Interpolation strength"),
+                         N_("1.0 is full optical flow; lower values fade cleanly "
+                            "toward the nearest native frame."), false)
     add_integer_with_range("smooth-fps", 0, 0, MAX_FPS,
                            N_("Target frame rate"),
                            N_("0 matches the screen. Going above the screen's "
@@ -125,6 +157,13 @@ vlc_module_begin()
                          N_("Brightness applied before HDR conversion."), false)
 
     set_section(N_("Picture"), NULL)
+    add_string("smooth-upscale", "auto", N_("Adaptive sharpening"),
+               N_("FidelityFX RCAS-style clamped adaptive sharpening in the "
+                  "motion-compensated pass (zero haloing)."), false)
+        change_string_list(upscale_values, upscale_names)
+    add_float_with_range("smooth-sharpness", 0.0, 0.0, 1.0, N_("Sharpness"),
+                         N_("0 uses the preset default for the selected sharpening "
+                            "mode (auto: 0.22, rcas: 0.35, off: 0.0)."), false)
     add_float_with_range("smooth-look", 0.0, 0.0, 1.0, N_("HDR look"),
                          N_("Adds contrast and colour to normal videos."), false)
     add_float_with_range("smooth-contrast", 1.0, 0.5, 1.5, N_("Contrast"),
@@ -231,10 +270,40 @@ static void Flush(filter_t *filter)
     Reset(filter->p_sys);
 }
 
+static void WriteStatus(const filter_sys_t *sys, const char *state)
+{
+    char *dir = config_GetUserDir(VLC_CACHE_DIR);
+    if (dir == NULL)
+        return;
+    vlc_mkdir(dir, 0700);
+    char path[1024];
+    const int n = snprintf(path, sizeof(path), "%s" DIR_SEP "velflow.status", dir);
+    free(dir);
+    if (n <= 0 || (size_t)n >= sizeof(path))
+        return;
+    FILE *fp = vlc_fopen(path, "wb");
+    if (fp == NULL)
+        return;
+    const char *gpu = sys->engine != NULL ? engine_device(sys->engine) : NULL;
+    const char *backend = sys->engine != NULL ? engine_backend(sys->engine) : NULL;
+    fprintf(fp, "State: %s\n", state);
+    if (gpu != NULL && gpu[0] != '\0')
+        fprintf(fp, "GPU: %s\n", gpu);
+    if (backend != NULL && backend[0] != '\0')
+        fprintf(fp, "Backend: %s\n", backend);
+    fprintf(fp, "Video: %dx%d | Target: %.2f fps\n",
+            sys->cfg.width, sys->cfg.height,
+            sys->period > 0.0 ? (double)CLOCK_FREQ / sys->period : 0.0);
+    fclose(fp);
+}
+
 static void GiveUp(filter_t *filter, const char *why)
 {
     filter_sys_t *sys = filter->p_sys;
     msg_Warn(filter, "%s, playing the video unchanged", why);
+    char status[256];
+    snprintf(status, sizeof(status), "%s (playing unchanged)", why);
+    WriteStatus(sys, status);
     engine_delete(sys->engine);
     sys->engine = NULL;
 }
@@ -541,7 +610,11 @@ static picture_t *Filter(filter_t *filter, picture_t *cur)
         if (sys->engine == NULL)
             GiveUp(filter, "smoothing and HDR need a Vulkan GPU");
         else
-            msg_Info(filter, "using %s", engine_device(sys->engine));
+        {
+            msg_Info(filter, "using %s — backend: %s",
+                     engine_device(sys->engine), engine_backend(sys->engine));
+            WriteStatus(sys, "Active");
+        }
     }
     if (sys->engine == NULL || cur->date <= VLC_TICK_INVALID)
         return cur;
@@ -681,6 +754,41 @@ static int Open(vlc_object_t *obj)
     sys->anime &= sys->interpolate;
     cfg.interpolate = sys->interpolate;
     cfg.drawn = sys->anime;
+
+    char *backend_str = var_InheritString(obj, "smooth-backend");
+    if (backend_str != NULL && strcmp(backend_str, "vendor") == 0)
+        cfg.backend = BACKEND_VENDOR;
+    else if (backend_str != NULL && strcmp(backend_str, "nvfruc") == 0)
+        cfg.backend = BACKEND_NVFRUC;
+    else if (backend_str != NULL && strcmp(backend_str, "velflow") == 0)
+        cfg.backend = BACKEND_VELFLOW;
+    else
+        cfg.backend = BACKEND_AUTO;
+    free(backend_str);
+
+    sys->nvfruc_dir = var_InheritString(obj, "smooth-nvfruc-dir");
+    cfg.nvfruc_dir = (sys->nvfruc_dir != NULL && sys->nvfruc_dir[0] != '\0')
+                   ? sys->nvfruc_dir : NULL;
+
+    char *upscale_str = var_InheritString(obj, "smooth-upscale");
+    if (upscale_str != NULL && strcmp(upscale_str, "off") == 0)
+        cfg.upscale = UPSCALE_OFF;
+    else if (upscale_str != NULL && strcmp(upscale_str, "rcas") == 0)
+        cfg.upscale = UPSCALE_RCAS;
+    else
+        cfg.upscale = UPSCALE_AUTO;
+    free(upscale_str);
+
+    float strength = var_InheritFloat(obj, "smooth-strength");
+    if (strength < 0.f) strength = 0.f;
+    if (strength > 1.f) strength = 1.f;
+    cfg.flow_blend = 1.f - strength;
+
+    float sharpness = var_InheritFloat(obj, "smooth-sharpness");
+    if (sharpness < 0.f) sharpness = 0.f;
+    if (sharpness > 1.f) sharpness = 1.f;
+    cfg.sharpness = sharpness;
+
     sys->period = (double)CLOCK_FREQ / fps;
     sys->latency = LATENCY;
     if (fmt->i_frame_rate > 0 && fmt->i_frame_rate_base > 0)
@@ -694,6 +802,7 @@ static int Open(vlc_object_t *obj)
     sys->analysis = analysis_new(cfg.width, cfg.height, cfg.bits, cfg.shift > 0);
     if (sys->analysis == NULL)
     {
+        free(sys->nvfruc_dir);
         free(sys);
         return VLC_ENOMEM;
     }
@@ -702,9 +811,12 @@ static int Open(vlc_object_t *obj)
     Reset(sys);
     filter->pf_video_filter = Filter;
     filter->pf_flush = Flush;
-    msg_Info(filter, "%dx%d %4.4s, motion %s, %.2f fps", cfg.width, cfg.height,
-             (const char *)&fmt->i_chroma,
-             !sys->interpolate ? "off" : sys->anime ? "anime" : "on", fps);
+    msg_Info(filter, "%dx%d %4.4s, motion %s, strength %.2f, upscale %s, %.2f fps",
+             cfg.width, cfg.height, (const char *)&fmt->i_chroma,
+             !sys->interpolate ? "off" : sys->anime ? "anime" : "on",
+             strength,
+             cfg.upscale == UPSCALE_OFF ? "off" : cfg.upscale == UPSCALE_RCAS ? "rcas" : "auto",
+             fps);
     return VLC_SUCCESS;
 }
 
@@ -720,7 +832,10 @@ static void Close(vlc_object_t *obj)
                  sys->repeats, sys->cuts, sys->cost, sys->worst, sys->quality);
     if (sys->pool != NULL)
         picture_pool_Release(sys->pool);
+    if (sys->engine != NULL)
+        WriteStatus(sys, "Idle (last video closed)");
     engine_delete(sys->engine);
     analysis_delete(sys->analysis);
+    free(sys->nvfruc_dir);
     free(sys);
 }

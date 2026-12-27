@@ -201,7 +201,29 @@ if [ -n "$TARGET_USER" ]; then
     chown "${TARGET_USER}${TARGET_GROUP:+:$TARGET_GROUP}" "$VLCRC" 2>/dev/null || true
 fi
 
+# Install the in-app VLC Lua extension (View -> VelFlow)
+LUA_SRC="$HERE/velflow.lua"
+if [ -f "$LUA_SRC" ]; then
+    if [ -n "$TARGET_USER" ]; then
+        DATA_BASE="$TARGET_HOME/.local/share"
+    else
+        DATA_BASE="${XDG_DATA_HOME:-$TARGET_HOME/.local/share}"
+    fi
+    EXT_DIR="$DATA_BASE/vlc/lua/extensions"
+    ensure_dir "$DATA_BASE"
+    ensure_dir "$DATA_BASE/vlc"
+    ensure_dir "$DATA_BASE/vlc/lua"
+    ensure_dir "$EXT_DIR"
+    cp "$LUA_SRC" "$EXT_DIR/velflow.lua"
+    chmod 644 "$EXT_DIR/velflow.lua"
+    if [ -n "$TARGET_USER" ]; then
+        chown "${TARGET_USER}${TARGET_GROUP:+:$TARGET_GROUP}" "$EXT_DIR/velflow.lua" 2>/dev/null || true
+    fi
+    echo "Installed VelFlow UI panel into $EXT_DIR/velflow.lua"
+fi
+
 echo ""
 echo "[DONE] VelFlow is installed and enabled!"
 echo "Just open any video in VLC normally."
-echo "To customize settings in VLC: Tools -> Preferences -> Show settings: All -> Video -> Filters -> VelFlow"
+echo "Open the VelFlow panel in VLC: View -> VelFlow"
+echo "Advanced settings: Tools -> Preferences -> Show settings: All -> Video -> Filters -> VelFlow"

@@ -84,6 +84,7 @@ jobs:
             vlc-plugin/packaging/windows/play.bat \
             vlc-plugin/packaging/windows/velflow-open.ps1 \
             vlc-plugin/packaging/windows/README.txt \
+            vlc-plugin/lua/extensions/velflow.lua \
             dist/velflow-vlc-windows-x64/
           for f in dist/velflow-vlc-windows-x64/*.bat; do
             sed -i 's/\r$//; s/$/\r/' "$f"
@@ -104,7 +105,8 @@ jobs:
             'velflow-vlc-windows-x64/libvelflow_plugin.dll' \
             'velflow-vlc-windows-x64/play.bat' \
             'velflow-vlc-windows-x64/uninstall.bat' \
-            'velflow-vlc-windows-x64/velflow-open.ps1' | sort)"
+            'velflow-vlc-windows-x64/velflow-open.ps1' \
+            'velflow-vlc-windows-x64/velflow.lua' | sort)"
           if [ "$actual" != "$expected" ]; then
             echo "Unexpected Windows archive contents:"
             echo "$actual"
@@ -143,9 +145,10 @@ jobs:
             vlc-plugin/packaging/linux/uninstall.sh \
             vlc-plugin/packaging/linux/play.sh \
             vlc-plugin/packaging/linux/README.txt \
+            vlc-plugin/lua/extensions/velflow.lua \
             dist/velflow-vlc-linux-x64/
           chmod +x dist/velflow-vlc-linux-x64/*.sh
-          chmod 644 dist/velflow-vlc-linux-x64/libvelflow_plugin.so dist/velflow-vlc-linux-x64/README.txt
+          chmod 644 dist/velflow-vlc-linux-x64/libvelflow_plugin.so dist/velflow-vlc-linux-x64/README.txt dist/velflow-vlc-linux-x64/velflow.lua
           tar -C dist -czf dist/velflow-vlc-linux-x64.tar.gz velflow-vlc-linux-x64
 
       - name: Validate Linux archive
@@ -156,7 +159,8 @@ jobs:
             'velflow-vlc-linux-x64/install.sh' \
             'velflow-vlc-linux-x64/libvelflow_plugin.so' \
             'velflow-vlc-linux-x64/play.sh' \
-            'velflow-vlc-linux-x64/uninstall.sh' | sort)"
+            'velflow-vlc-linux-x64/uninstall.sh' \
+            'velflow-vlc-linux-x64/velflow.lua' | sort)"
           if [ "$actual" != "$expected" ]; then
             echo "Unexpected Linux archive contents:"
             echo "$actual"
@@ -228,9 +232,10 @@ jobs:
               vlc-plugin/packaging/macos/uninstall.command \
               vlc-plugin/packaging/macos/play.sh \
               vlc-plugin/packaging/macos/README.txt \
+              vlc-plugin/lua/extensions/velflow.lua \
               "dist/${pkg}/"
             chmod +x "dist/${pkg}"/*.command "dist/${pkg}"/*.sh
-            chmod 644 "dist/${pkg}/libvelflow_plugin.dylib" "dist/${pkg}/README.txt"
+            chmod 644 "dist/${pkg}/libvelflow_plugin.dylib" "dist/${pkg}/README.txt" "dist/${pkg}/velflow.lua"
             COPYFILE_DISABLE=1 tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
           done
 
@@ -287,7 +292,7 @@ jobs:
 
             Zero coding, zero compilers — download for your platform and go.
 
-            ### 1. VLC Plugin (60–120 fps Vulkan Motion Interpolation + HDR-to-SDR)
+            ### 1. VLC Plugin (60–240 fps Optical Flow + GPU Frame Gen + HDR-to-SDR)
             | Platform | Package | One-Time Setup | Portable (No Install) |
             |---|---|---|---|
             | **Windows (64-bit)** | `velflow-vlc-windows-x64.zip` | Double-click `install.bat` | Drag any video onto `play.bat` |
@@ -295,10 +300,15 @@ jobs:
             | **macOS (Apple Silicon)** | `velflow-vlc-macos-arm64.tar.gz` | Double-click `install.command` | `./play.sh video.mkv` |
             | **macOS (Intel)** | `velflow-vlc-macos-x64.tar.gz` | Double-click `install.command` | `./play.sh video.mkv` |
 
+            - **New in v2.3.0 (VLC):**
+              - **In-app VelFlow Control Panel** (`View → VelFlow` on Windows/Linux; `VLC → Extensions → VelFlow` on macOS) with live GPU/backend readout, quick ON/OFF toggle, presets (`Smooth Film`, `Anime Clean`, `HDR Glow`, `Reset`), and full motion/HDR/RCAS controls.
+              - **v2.3 optical flow pipeline:** anti-aliased pyramid downsample, edge-preserving joint bilateral flow polish + `3×3` error dilation (`bilateral.comp`), confetti-free warp with static overlay lock, block-level scene-cut detection, and `--smooth-strength`.
+              - **GPU-aware backend & sharpening:** runtime NVIDIA `VK_NV_optical_flow` hardware flow (`nvflow.comp`), optional runtime loader for user-supplied **NVIDIA `NvOFFRUC`** (8-bit SDR only, via `--smooth-backend nvfruc` / `--smooth-nvfruc-dir`), FidelityFX RCAS-style clamped adaptive sharpening (`--smooth-upscale`, `--smooth-sharpness`), and automatic fallback to VelFlow v2.3 compute shaders.
+
             ### 2. YouTube Browser Extension (WebGL2 Optical Flow + Frame Adjustment + HDR Glow)
             - Download **`velflow-yt-extension.zip`**, extract it, open `chrome://extensions` (or `edge://extensions` / `brave://extensions`), enable **Developer mode**, and click **Load unpacked**.
-            - **New in v2.2.0:** Rebuilt **WebGL2 Optical Flow** pipeline (per-level 3×3 vector median, symmetric midpoint projection + occlusion mask, joint bilateral polish, RGB scene-cut detection, and PLL genlock pacing) to eliminate tearing, ghosting, and judder — plus a **unified, ultra-responsive `Optical Flow` + `HDR Filters` panel** right inside the YouTube player bar button (`Alt+F`) with presets, all 6 live filter sliders, Reset Filters, master ON/OFF, and full event isolation from YouTube!
-            - Toggle live **Optical Flow + HDR Glow** with **`Alt+V`**, right-click the **Vel icon** to open **HDR Filters**, right-click the **FPS pill** to cycle Target FPS, or click the **VLC icon** to open the video in VLC with 60–120 fps Vulkan motion.
+            - **New in v2.3.0 (YouTube):** `1×1` scene-cut pass, 3-slot held-frame bridging, confetti-free warp, and refined `120/144 Hz` pacing — plus the unified `Optical Flow` + `HDR Filters` panel right inside the YouTube player bar button (`Alt+F`).
+            - Toggle live **Optical Flow + HDR Glow** with **`Alt+V`**, right-click the **Vel icon** to open **HDR Filters**, right-click the **FPS pill** to cycle Target FPS, or click the **VLC icon** to open the video in VLC with GPU motion smoothing.
 
             ### Checksums
             Verify downloads with `SHA256SUMS.txt`.

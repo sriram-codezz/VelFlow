@@ -1,6 +1,7 @@
 #version 450
 // Hierarchical block matching, one pyramid level at a time. Finds, for each
 // 4x4 block of A, where it went in B. Vectors are in full-size pixels.
+// v2.3: static-patch early exit + extended axial whip-pan probes.
 // SPDX-License-Identifier: LGPL-2.1-or-later
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 2) uniform sampler2D texA;
@@ -44,28 +45,41 @@ void main()
     if (pc.coarsest != 0) {
         pred = vec2(0.0);
         low = cost(best);
-        for (int y = -pc.radius; y <= pc.radius; y++)
-            for (int x = -pc.radius; x <= pc.radius; x++) {
-                vec2 v = vec2(x, y);
-                float c = cost(v);
-                if (c < low) { low = c; best = v; }
+        // Fast early exit skips exhaustive search on letterbox bars and static fills
+        if (low > 0.006) {
+            for (int y = -pc.radius; y <= pc.radius; y++)
+                for (int x = -pc.radius; x <= pc.radius; x++) {
+                    if (x == 0 && y == 0) continue;
+                    vec2 v = vec2(x, y);
+                    float c = cost(v);
+                    if (c < low) { low = c; best = v; }
+                }
+            // Extended axial probes catch fast camera whip-pans cheaply
+            float rE = float(pc.radius + 2);
+            vec2 ext[4] = vec2[4](vec2(-rE, 0.0), vec2(rE, 0.0), vec2(0.0, -rE), vec2(0.0, rE));
+            for (int i = 0; i < 4; i++) {
+                float c = cost(ext[i]);
+                if (c < low) { low = c; best = ext[i]; }
             }
+        }
     } else {
         ivec2 pg = g / 2, top = textureSize(parent, 0) - 1;
         pred = texelFetch(parent, min(pg, top), 0).xy / pc.scale;
         best = pred;
         low = cost(best);
-        float c = cost(vec2(0.0));
-        if (c < low) { low = c; best = vec2(0.0); }
-        // The parents nearest to this block matter most
-        ivec2 q = (g & 1) * 2 - 1;
-        for (int i = 0; i < 6 && low > 0.003; i++) {
-            ivec2 o = i == 0 ? ivec2(q.x, 0) : i == 1 ? ivec2(0, q.y)
-                    : i == 2 ? q : i == 3 ? ivec2(-q.x, 0)
-                    : i == 4 ? ivec2(0, -q.y) : q * 2;
-            vec2 v = texelFetch(parent, clamp(pg + o, ivec2(0), top), 0).xy / pc.scale;
-            c = cost(v);
-            if (c < low) { low = c; best = v; }
+        if (low > 0.004) {
+            float c = cost(vec2(0.0));
+            if (c < low) { low = c; best = vec2(0.0); }
+            // The parents nearest to this block matter most
+            ivec2 q = (g & 1) * 2 - 1;
+            for (int i = 0; i < 6 && low > 0.003; i++) {
+                ivec2 o = i == 0 ? ivec2(q.x, 0) : i == 1 ? ivec2(0, q.y)
+                        : i == 2 ? q : i == 3 ? ivec2(-q.x, 0)
+                        : i == 4 ? ivec2(0, -q.y) : q * 2;
+                vec2 v = texelFetch(parent, clamp(pg + o, ivec2(0), top), 0).xy / pc.scale;
+                c = cost(v);
+                if (c < low) { low = c; best = v; }
+            }
         }
     }
 

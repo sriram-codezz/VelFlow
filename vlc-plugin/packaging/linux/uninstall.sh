@@ -146,5 +146,17 @@ if [ -f "$VLCRC" ]; then
     echo "Updated $VLCRC."
 fi
 
+# Remove the in-app VLC Lua extension if installed
+if [ -n "$TARGET_USER" ]; then
+    DATA_BASE="$TARGET_HOME/.local/share"
+else
+    DATA_BASE="${XDG_DATA_HOME:-$TARGET_HOME/.local/share}"
+fi
+EXT_FILE="$DATA_BASE/vlc/lua/extensions/velflow.lua"
+if [ -f "$EXT_FILE" ]; then
+    rm -f "$EXT_FILE"
+    echo "Removed $EXT_FILE"
+fi
+
 echo ""
 echo "[DONE] VelFlow has been uninstalled."

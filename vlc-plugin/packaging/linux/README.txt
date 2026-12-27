@@ -22,6 +22,7 @@ Option 2 — Portable (No Install):
   ./play.sh --debug video.mkv      # shows what the plugin is doing
 
 Settings inside VLC:
-  Tools -> Preferences -> Show settings: All -> Video -> Filters -> VelFlow
+  Control panel: View -> VelFlow
+  Advanced: Tools -> Preferences -> Show settings: All -> Video -> Filters -> VelFlow
   - For 4K (2160p) motion smoothing on strong GPUs, set
     "Largest video height to smooth" to 2160.

@@ -19,6 +19,7 @@
 #endif
 
 #include "engine.h"
+#include "nvfruc.h"
 
 #include "import.h"
 #include "lut.h"
@@ -27,6 +28,8 @@
 #include "search.h"
 #include "median.h"
 #include "project.h"
+#include "bilateral.h"
+#include "nvflow.h"
 #include "warp.h"
 
 #define MAX_LEVELS 6
@@ -55,12 +58,14 @@
     F(UpdateDescriptorSets) F(CreateCommandPool) F(DestroyCommandPool) \
     F(AllocateCommandBuffers) F(BeginCommandBuffer) F(EndCommandBuffer) \
     F(CmdPipelineBarrier) F(CmdBindPipeline) F(CmdBindDescriptorSets) \
-    F(CmdPushConstants) F(CmdDispatch) F(CreateFence) F(DestroyFence) \
+    F(CmdPushConstants) F(CmdDispatch) F(CmdCopyImage) \
+    F(CreateFence) F(DestroyFence) \
     F(CreateQueryPool) F(DestroyQueryPool) F(CmdResetQueryPool) \
     F(CmdWriteTimestamp) F(GetQueryPoolResults) \
     F(ResetFences) F(WaitForFences) F(QueueSubmit)
 
-enum { P_LUT, P_DIRECT, P_IMPORT, P_DOWN, P_SEARCH, P_MEDIAN, P_PROJECT, P_WARP, P_COUNT };
+enum { P_LUT, P_DIRECT, P_IMPORT, P_DOWN, P_SEARCH, P_MEDIAN, P_PROJECT,
+       P_BILATERAL, P_NVFLOW, P_WARP, P_COUNT };
 
 struct image { VkImage img; VkDeviceMemory mem; VkImageView view; int w, h; };
 struct buffer { VkBuffer buf; VkDeviceMemory mem; uint8_t *map; bool coherent; };
@@ -83,17 +88,20 @@ struct import_pc
     int32_t base;                       /* direct only */
 };
 struct search_pc { float scale; int32_t coarsest, radius; float lambda; };
+struct project_pc { float t; int32_t drawn; };
 struct warp_pc
 {
     int32_t size[2], offset[2];
     int32_t pitch, chroma, semiplanar, wide, shift;
     float maxcode, t;
     int32_t copy, fast, drawn;
+    float blend, sharpness;
 };
 
 struct engine
 {
     struct engine_config cfg;
+    nvfruc_t *fruc;
     void *lib;
 #define DECLARE(name) PFN_vk##name name;
     INSTANCE_FUNCS(DECLARE)
@@ -101,14 +109,34 @@ struct engine
 #undef DECLARE
 
     VkInstance instance;
+    uint32_t api_version;
     VkPhysicalDevice gpu;
     VkPhysicalDeviceMemoryProperties memory;
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+    char backend_name[128];
+    uint32_t vendor_id;
     uint32_t family;
     VkDevice dev;
     VkQueue queue;
 
-    VkSampler sampler;
+    /* Optional NVIDIA Hardware Optical Flow Accelerator (VK_NV_optical_flow) */
+    bool use_nv_ofa;
+    uint32_t ofa_family;
+    VkQueue ofa_queue;
+    VkCommandPool ofa_cmds;
+    VkCommandBuffer ofa_cmd;
+    VkFence ofa_fence;
+    struct image ofa_in[2], ofa_flow[2];
+#ifdef VK_NV_optical_flow
+    VkOpticalFlowSessionNV ofa_session;
+    PFN_vkGetPhysicalDeviceOpticalFlowImageFormatsNV fn_ofa_formats;
+    PFN_vkCreateOpticalFlowSessionNV fn_ofa_create;
+    PFN_vkDestroyOpticalFlowSessionNV fn_ofa_destroy;
+    PFN_vkBindOpticalFlowSessionImageNV fn_ofa_bind;
+    PFN_vkCmdOpticalFlowExecuteNV fn_ofa_exec;
+#endif
+
+    VkSampler sampler, nearest_sampler;
     VkDescriptorSetLayout set_layout;
     VkPipelineLayout layout;
     VkPipeline pipe[P_COUNT];
@@ -134,12 +162,14 @@ struct engine
     /* Indexed by the slot that holds the current picture */
     VkDescriptorSet s_lut, s_import[2], s_down[2][MAX_LEVELS + 1];
     VkDescriptorSet s_search[2][2][MAX_LEVELS + 1], s_median[2][MAX_LEVELS + 1];
-    VkDescriptorSet s_project[2][ENGINE_MAX_OUT], s_field[ENGINE_MAX_OUT],
+    VkDescriptorSet s_nvflow[2];
+    VkDescriptorSet s_project[2][ENGINE_MAX_OUT], s_field[2][ENGINE_MAX_OUT],
                     s_warp[2][ENGINE_MAX_OUT];
 
     int slot;
     int pushed;                         /* pictures seen, up to 2 */
     bool fresh, fast, searched;
+    float eff_sharpness;
     double last_ms;
 #ifdef ENGINE_PROFILE
     VkQueryPool queries;
@@ -256,13 +286,26 @@ static VkFormat chroma_format(const engine_t *e)
     return e->bps == 2 ? VK_FORMAT_R16G16_UNORM : VK_FORMAT_R8G8_UNORM;
 }
 
+static const char *vendor_name(uint32_t id)
+{
+    switch (id)
+    {
+        case 0x10DE: return "NVIDIA";
+        case 0x1002: return "AMD";
+        case 0x8086: return "Intel";
+        case 0x106B: return "Apple";
+        default:     return "Vulkan GPU";
+    }
+}
+
 static bool open_device(engine_t *e)
 {
     const char *err = "Vulkan is not installed";
     int candidate = 0;
+    PFN_vkGetInstanceProcAddr gipa = NULL;
     for (;;)
     {
-        PFN_vkGetInstanceProcAddr gipa = load_vulkan(e, &candidate);
+        gipa = load_vulkan(e, &candidate);
         if (gipa == NULL)
         {
             say(e, err);
@@ -282,9 +325,28 @@ static bool open_device(engine_t *e)
 #endif
         }
 
-        const VkApplicationInfo app = {
+        e->api_version = VK_API_VERSION_1_0;
+#ifdef VK_API_VERSION_1_1
+        PFN_vkEnumerateInstanceVersion enum_ver =
+            (PFN_vkEnumerateInstanceVersion)gipa(NULL, "vkEnumerateInstanceVersion");
+        if (enum_ver != NULL)
+        {
+            uint32_t ver = 0;
+            if (enum_ver(&ver) == VK_SUCCESS)
+            {
+# ifdef VK_API_VERSION_1_3
+                if (ver >= VK_API_VERSION_1_3)
+                    e->api_version = VK_API_VERSION_1_3;
+                else
+# endif
+                if (ver >= VK_API_VERSION_1_1)
+                    e->api_version = VK_API_VERSION_1_1;
+            }
+        }
+#endif
+        VkApplicationInfo app = {
             .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
-            .pApplicationName = "smooth", .apiVersion = VK_API_VERSION_1_0,
+            .pApplicationName = "velflow", .apiVersion = e->api_version,
         };
         VkInstanceCreateInfo ici = {
             .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -302,6 +364,14 @@ static bool open_device(engine_t *e)
             e->instance = VK_NULL_HANDLE;
         }
 #endif
+        if (e->instance == VK_NULL_HANDLE
+         && create(&ici, NULL, &e->instance) != VK_SUCCESS
+         && e->api_version != VK_API_VERSION_1_0)
+        {
+            e->api_version = VK_API_VERSION_1_0;
+            app.apiVersion = VK_API_VERSION_1_0;
+            e->instance = VK_NULL_HANDLE;
+        }
         if (e->instance == VK_NULL_HANDLE
          && create(&ici, NULL, &e->instance) != VK_SUCCESS)
         {
@@ -365,19 +435,26 @@ static bool open_device(engine_t *e)
             uint32_t qn = 16;
             e->GetPhysicalDeviceQueueFamilyProperties(gpus[i], &qn, q);
             int family = -1;
+            int ofa_family = -1;
             for (uint32_t j = 0; j < qn; j++)
             {
+#ifdef VK_NV_optical_flow
+                if (ofa_family < 0 && (q[j].queueFlags & VK_QUEUE_OPTICAL_FLOW_BIT_NV))
+                    ofa_family = (int)j;
+#endif
                 if (!(q[j].queueFlags & VK_QUEUE_COMPUTE_BIT))
                     continue;
                 /* A compute-only queue does not wait behind the display */
                 if (family < 0 || !(q[j].queueFlags & VK_QUEUE_GRAPHICS_BIT))
-                    family = j;
+                    family = (int)j;
             }
             if (family < 0)
                 continue;
             best = score;
             e->gpu = gpus[i];
-            e->family = family;
+            e->family = (uint32_t)family;
+            e->ofa_family = ofa_family >= 0 ? (uint32_t)ofa_family : UINT32_MAX;
+            e->vendor_id = p.vendorID;
             memcpy(e->name, p.deviceName, sizeof(e->name));
         }
         if (best == 0)
@@ -395,8 +472,10 @@ static bool open_device(engine_t *e)
     }
     e->GetPhysicalDeviceMemoryProperties(e->gpu, &e->memory);
 
-    const char *exts[1];
+    const char *exts[4];
     uint32_t ext_count = 0;
+    bool has_nv_ofa_ext = false;
+    bool has_sync2_ext = false;
     uint32_t xn = 0;
     e->EnumerateDeviceExtensionProperties(e->gpu, NULL, &xn, NULL);
     VkExtensionProperties *x = calloc(xn + 1, sizeof(*x));
@@ -404,36 +483,197 @@ static bool open_device(engine_t *e)
         return false;
     e->EnumerateDeviceExtensionProperties(e->gpu, NULL, &xn, x);
     for (uint32_t i = 0; i < xn; i++)
+    {
         if (!strcmp(x[i].extensionName, "VK_KHR_portability_subset"))
             exts[ext_count++] = "VK_KHR_portability_subset";
+#ifdef VK_NV_optical_flow
+        else if (!strcmp(x[i].extensionName, VK_NV_OPTICAL_FLOW_EXTENSION_NAME))
+            has_nv_ofa_ext = true;
+        else if (!strcmp(x[i].extensionName, "VK_KHR_synchronization2"))
+            has_sync2_ext = true;
+#endif
+    }
     free(x);
 
+    const uint32_t base_ext_count = ext_count;
+    bool enable_ofa = false;
+#ifdef VK_NV_optical_flow
+    VkPhysicalDeviceOpticalFlowFeaturesNV ofa_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPTICAL_FLOW_FEATURES_NV,
+        .opticalFlow = VK_TRUE,
+    };
+    bool sync2_ok = false;
+# ifdef VK_API_VERSION_1_3
+    sync2_ok = e->api_version >= VK_API_VERSION_1_3;
+# endif
+    bool deps_ok = false;
+# ifdef VK_API_VERSION_1_1
+    deps_ok = e->api_version >= VK_API_VERSION_1_1 && (sync2_ok || has_sync2_ext);
+# endif
+    if (e->cfg.interpolate && e->cfg.backend != BACKEND_VELFLOW
+     && e->vendor_id == 0x10DE && has_nv_ofa_ext && deps_ok
+     && e->ofa_family != UINT32_MAX)
+    {
+        e->fn_ofa_formats = (PFN_vkGetPhysicalDeviceOpticalFlowImageFormatsNV)
+            gipa(e->instance, "vkGetPhysicalDeviceOpticalFlowImageFormatsNV");
+        if (e->fn_ofa_formats != NULL)
+        {
+            bool in_ok = false, out_ok = false;
+            VkOpticalFlowImageFormatInfoNV fi = {
+                .sType = VK_STRUCTURE_TYPE_OPTICAL_FLOW_IMAGE_FORMAT_INFO_NV,
+                .usage = VK_OPTICAL_FLOW_USAGE_INPUT_BIT_NV,
+            };
+            uint32_t fc = 0;
+            if (e->fn_ofa_formats(e->gpu, &fi, &fc, NULL) == VK_SUCCESS && fc > 0)
+            {
+                VkOpticalFlowImageFormatPropertiesNV *fp = calloc(fc, sizeof(*fp));
+                if (fp != NULL)
+                {
+                    for (uint32_t i = 0; i < fc; i++)
+                        fp[i].sType = VK_STRUCTURE_TYPE_OPTICAL_FLOW_IMAGE_FORMAT_PROPERTIES_NV;
+                    if (e->fn_ofa_formats(e->gpu, &fi, &fc, fp) == VK_SUCCESS)
+                        for (uint32_t i = 0; i < fc; i++)
+                            if (fp[i].format == VK_FORMAT_R8_UNORM)
+                                in_ok = true;
+                    free(fp);
+                }
+            }
+            fi.usage = VK_OPTICAL_FLOW_USAGE_OUTPUT_BIT_NV;
+            fc = 0;
+            if (e->fn_ofa_formats(e->gpu, &fi, &fc, NULL) == VK_SUCCESS && fc > 0)
+            {
+                VkOpticalFlowImageFormatPropertiesNV *fp = calloc(fc, sizeof(*fp));
+                if (fp != NULL)
+                {
+                    for (uint32_t i = 0; i < fc; i++)
+                        fp[i].sType = VK_STRUCTURE_TYPE_OPTICAL_FLOW_IMAGE_FORMAT_PROPERTIES_NV;
+                    if (e->fn_ofa_formats(e->gpu, &fi, &fc, fp) == VK_SUCCESS)
+                        for (uint32_t i = 0; i < fc; i++)
+                            if (fp[i].format == VK_FORMAT_R16G16_SINT)
+                                out_ok = true;
+                    free(fp);
+                }
+            }
+            if (in_ok && out_ok)
+            {
+                enable_ofa = true;
+                exts[ext_count++] = VK_NV_OPTICAL_FLOW_EXTENSION_NAME;
+                if (!sync2_ok && has_sync2_ext)
+                    exts[ext_count++] = "VK_KHR_synchronization2";
+            }
+        }
+    }
+#else
+    (void)has_nv_ofa_ext;
+    (void)has_sync2_ext;
+#endif
+
     const float priority = 1.f;
-    const VkDeviceQueueCreateInfo qci = {
+    VkDeviceQueueCreateInfo qci[2];
+    uint32_t qcount = 1;
+    qci[0] = (VkDeviceQueueCreateInfo){
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
         .queueFamilyIndex = e->family, .queueCount = 1,
         .pQueuePriorities = &priority,
     };
+    if (enable_ofa && e->ofa_family != e->family)
+    {
+        qci[1] = (VkDeviceQueueCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = e->ofa_family, .queueCount = 1,
+            .pQueuePriorities = &priority,
+        };
+        qcount = 2;
+    }
+
     const VkPhysicalDeviceFeatures features = {
         .shaderStorageImageWriteWithoutFormat = VK_TRUE,
     };
-    const VkDeviceCreateInfo dci = {
+    VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-        .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
+        .queueCreateInfoCount = qcount, .pQueueCreateInfos = qci,
         .enabledExtensionCount = ext_count, .ppEnabledExtensionNames = exts,
         .pEnabledFeatures = &features,
     };
-    if (e->CreateDevice(e->gpu, &dci, NULL, &e->dev) != VK_SUCCESS)
+#ifdef VK_NV_optical_flow
+    if (enable_ofa)
+        dci.pNext = &ofa_feat;
+#endif
+
+    VkResult dev_res = e->CreateDevice(e->gpu, &dci, NULL, &e->dev);
+    if (dev_res != VK_SUCCESS && enable_ofa)
+    {
+        /* Retry cleanly without vendor optical flow extension */
+        enable_ofa = false;
+        dci.pNext = NULL;
+        dci.queueCreateInfoCount = 1;
+        ext_count = base_ext_count;
+        dci.enabledExtensionCount = ext_count;
+        e->dev = VK_NULL_HANDLE;
+        dev_res = e->CreateDevice(e->gpu, &dci, NULL, &e->dev);
+    }
+    if (dev_res != VK_SUCCESS)
     {
         e->dev = VK_NULL_HANDLE;
         return false;
     }
+
 #define LOAD(name) \
     if ((e->name = (PFN_vk##name)e->GetDeviceProcAddr(e->dev, "vk" #name)) == NULL) \
         return false;
     DEVICE_FUNCS(LOAD)
 #undef LOAD
     e->GetDeviceQueue(e->dev, e->family, 0, &e->queue);
+
+#ifdef VK_NV_optical_flow
+    if (enable_ofa)
+    {
+        e->fn_ofa_create = (PFN_vkCreateOpticalFlowSessionNV)
+            e->GetDeviceProcAddr(e->dev, "vkCreateOpticalFlowSessionNV");
+        e->fn_ofa_destroy = (PFN_vkDestroyOpticalFlowSessionNV)
+            e->GetDeviceProcAddr(e->dev, "vkDestroyOpticalFlowSessionNV");
+        e->fn_ofa_bind = (PFN_vkBindOpticalFlowSessionImageNV)
+            e->GetDeviceProcAddr(e->dev, "vkBindOpticalFlowSessionImageNV");
+        e->fn_ofa_exec = (PFN_vkCmdOpticalFlowExecuteNV)
+            e->GetDeviceProcAddr(e->dev, "vkCmdOpticalFlowExecuteNV");
+        if (e->fn_ofa_create && e->fn_ofa_destroy && e->fn_ofa_bind && e->fn_ofa_exec)
+        {
+            e->GetDeviceQueue(e->dev, e->ofa_family, 0, &e->ofa_queue);
+            e->use_nv_ofa = true;
+        }
+    }
+#endif
+
+    /* Resolve adaptive sharpening (AMD FidelityFX RCAS-style) */
+    if (e->cfg.upscale == UPSCALE_RCAS)
+        e->eff_sharpness = e->cfg.sharpness > 0.f ? e->cfg.sharpness : 0.35f;
+    else if (e->cfg.upscale == UPSCALE_AUTO)
+        e->eff_sharpness = e->cfg.sharpness > 0.f ? e->cfg.sharpness : 0.22f;
+    else
+        e->eff_sharpness = e->cfg.sharpness;
+    if (e->eff_sharpness < 0.f) e->eff_sharpness = 0.f;
+    if (e->eff_sharpness > 1.f) e->eff_sharpness = 1.f;
+
+    /* Set honest backend label & log exact GPU detection result */
+    const char *vname = vendor_name(e->vendor_id);
+    if (e->use_nv_ofa)
+        snprintf(e->backend_name, sizeof(e->backend_name),
+                 "%s NV Optical Flow (VK_NV_optical_flow)%s",
+                 vname, e->eff_sharpness > 0.005f ? " + RCAS" : "");
+    else if (e->vendor_id == 0x1002 && e->eff_sharpness > 0.005f)
+        snprintf(e->backend_name, sizeof(e->backend_name),
+                 "%s FidelityFX RCAS + VelFlow v2.3", vname);
+    else if (e->eff_sharpness > 0.005f)
+        snprintf(e->backend_name, sizeof(e->backend_name),
+                 "%s VelFlow v2.3 + RCAS", vname);
+    else
+        snprintf(e->backend_name, sizeof(e->backend_name),
+                 "%s VelFlow v2.3", vname);
+
+    char msg[512];
+    snprintf(msg, sizeof(msg), "GPU detected: %s (%s) — backend: %s",
+             e->name, vname, e->backend_name);
+    say(e, msg);
     return true;
 }
 
@@ -492,8 +732,8 @@ static bool make_buffer(engine_t *e, struct buffer *b, size_t size, bool readbac
     return true;
 }
 
-static bool make_volume(engine_t *e, struct image *im, int w, int h, int depth,
-                        VkFormat f)
+static bool make_volume_usage(engine_t *e, struct image *im, int w, int h, int depth,
+                              VkFormat f, VkImageUsageFlags extra_usage)
 {
     const VkImageCreateInfo ci = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -501,7 +741,7 @@ static bool make_volume(engine_t *e, struct image *im, int w, int h, int depth,
         .format = f, .extent = { w, h, depth },
         .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
+        .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | extra_usage,
     };
     im->w = w;
     im->h = h;
@@ -525,10 +765,77 @@ static bool make_volume(engine_t *e, struct image *im, int w, int h, int depth,
     return e->CreateImageView(e->dev, &vi, NULL, &im->view) == VK_SUCCESS;
 }
 
+static bool make_volume(engine_t *e, struct image *im, int w, int h, int depth,
+                        VkFormat f)
+{
+    return make_volume_usage(e, im, w, h, depth, f, 0);
+}
+
 static bool make_image(engine_t *e, struct image *im, int w, int h, VkFormat f)
 {
-    return make_volume(e, im, w, h, 1, f);
+    return make_volume_usage(e, im, w, h, 1, f, 0);
 }
+
+#ifdef VK_NV_optical_flow
+static bool make_ofa_image(engine_t *e, struct image *im, int w, int h,
+                           VkFormat f, VkOpticalFlowUsageFlagsNV ofa_usage,
+                           VkImageUsageFlags img_usage)
+{
+    const VkOpticalFlowImageFormatInfoNV fi = {
+        .sType = VK_STRUCTURE_TYPE_OPTICAL_FLOW_IMAGE_FORMAT_INFO_NV,
+        .usage = ofa_usage,
+    };
+    const uint32_t families[2] = { e->family, e->ofa_family };
+    const bool concurrent = e->ofa_family != e->family;
+    const VkImageCreateInfo ci = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .pNext = &fi,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = f, .extent = { w, h, 1 },
+        .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = img_usage,
+        .sharingMode = concurrent ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
+        .queueFamilyIndexCount = concurrent ? 2 : 0,
+        .pQueueFamilyIndices = concurrent ? families : NULL,
+    };
+    im->w = w;
+    im->h = h;
+    if (e->CreateImage(e->dev, &ci, NULL, &im->img) != VK_SUCCESS)
+        return false;
+    VkMemoryRequirements req;
+    e->GetImageMemoryRequirements(e->dev, im->img, &req);
+    int type = find_memory(e, req.memoryTypeBits,
+                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (type < 0)
+        type = find_memory(e, req.memoryTypeBits, 0);
+    if (!allocate(e, &req, type, &im->mem)
+     || e->BindImageMemory(e->dev, im->img, im->mem, 0) != VK_SUCCESS)
+        return false;
+    const VkImageViewCreateInfo vi = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = im->img,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = f,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+    };
+    return e->CreateImageView(e->dev, &vi, NULL, &im->view) == VK_SUCCESS;
+}
+
+static void disable_nv_ofa(engine_t *e, const char *why)
+{
+    if (!e->use_nv_ofa && e->ofa_session == VK_NULL_HANDLE)
+        return;
+    e->use_nv_ofa = false;
+    if (why != NULL)
+    {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "%s — falling back to VelFlow v2.3 compute", why);
+        say(e, msg);
+    }
+    snprintf(e->backend_name, sizeof(e->backend_name),
+             "%s VelFlow v2.3%s", vendor_name(e->vendor_id),
+             e->eff_sharpness > 0.005f ? " + RCAS" : "");
+}
+#endif
 
 static bool make_pipeline(engine_t *e, int index, const uint32_t *code, size_t size)
 {
@@ -554,9 +861,10 @@ static bool make_pipeline(engine_t *e, int index, const uint32_t *code, size_t s
 }
 
 /* Bindings: 0, 1 buffers; 2 to 6 sampled images; 8, 9 written images */
-static bool make_set(engine_t *e, VkDescriptorSet *set, const struct buffer *b0,
-                     const struct buffer *b1, const struct image *const in[5],
-                     const struct image *w0, const struct image *w1)
+static bool make_set_sampler(engine_t *e, VkDescriptorSet *set, VkSampler sampler,
+                             const struct buffer *b0, const struct buffer *b1,
+                             const struct image *const in[5],
+                             const struct image *w0, const struct image *w1)
 {
     const VkDescriptorSetAllocateInfo ai = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -591,7 +899,7 @@ static bool make_set(engine_t *e, VkDescriptorSet *set, const struct buffer *b0,
         if (im == NULL)
             continue;
         ii[k] = (VkDescriptorImageInfo){
-            i < 5 ? e->sampler : VK_NULL_HANDLE, im->view, VK_IMAGE_LAYOUT_GENERAL,
+            i < 5 ? sampler : VK_NULL_HANDLE, im->view, VK_IMAGE_LAYOUT_GENERAL,
         };
         w[n++] = (VkWriteDescriptorSet){
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = *set,
@@ -605,6 +913,13 @@ static bool make_set(engine_t *e, VkDescriptorSet *set, const struct buffer *b0,
     return true;
 }
 
+static bool make_set(engine_t *e, VkDescriptorSet *set, const struct buffer *b0,
+                     const struct buffer *b1, const struct image *const in[5],
+                     const struct image *w0, const struct image *w1)
+{
+    return make_set_sampler(e, set, e->sampler, b0, b1, in, w0, w1);
+}
+
 static bool make_objects(engine_t *e)
 {
     const VkSamplerCreateInfo si = {
@@ -614,7 +929,15 @@ static bool make_objects(engine_t *e)
         .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
         .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
     };
-    if (e->CreateSampler(e->dev, &si, NULL, &e->sampler) != VK_SUCCESS)
+    const VkSamplerCreateInfo nsi = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+    };
+    if (e->CreateSampler(e->dev, &si, NULL, &e->sampler) != VK_SUCCESS
+     || e->CreateSampler(e->dev, &nsi, NULL, &e->nearest_sampler) != VK_SUCCESS)
         return false;
 
     VkDescriptorSetLayoutBinding b[9];
@@ -651,10 +974,12 @@ static bool make_objects(engine_t *e)
      && (!make_pipeline(e, P_DOWN, down_spv, sizeof(down_spv))
       || !make_pipeline(e, P_SEARCH, search_spv, sizeof(search_spv))
       || !make_pipeline(e, P_MEDIAN, median_spv, sizeof(median_spv))
-      || !make_pipeline(e, P_PROJECT, project_spv, sizeof(project_spv))))
+      || !make_pipeline(e, P_PROJECT, project_spv, sizeof(project_spv))
+      || !make_pipeline(e, P_BILATERAL, bilateral_spv, sizeof(bilateral_spv))
+      || !make_pipeline(e, P_NVFLOW, nvflow_spv, sizeof(nvflow_spv))))
         return false;
 
-    enum { SETS = 64 + 6 * ENGINE_MAX_OUT };
+    enum { SETS = 68 + 8 * ENGINE_MAX_OUT };
     const VkDescriptorPoolSize ps[] = {
         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SETS * 2 },
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SETS * 5 },
@@ -679,7 +1004,35 @@ static bool make_objects(engine_t *e)
         .commandPool = e->cmds, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
         .commandBufferCount = 1,
     };
-    return e->AllocateCommandBuffers(e->dev, &ai, &e->cmd) == VK_SUCCESS;
+    if (e->AllocateCommandBuffers(e->dev, &ai, &e->cmd) != VK_SUCCESS)
+        return false;
+
+#ifdef VK_NV_optical_flow
+    if (e->use_nv_ofa)
+    {
+        const VkCommandPoolCreateInfo oci = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+            .queueFamilyIndex = e->ofa_family,
+        };
+        if (e->CreateCommandPool(e->dev, &oci, NULL, &e->ofa_cmds) != VK_SUCCESS
+         || e->CreateFence(e->dev, &fi, NULL, &e->ofa_fence) != VK_SUCCESS)
+        {
+            disable_nv_ofa(e, "NV OFA command pool init failed");
+        }
+        else
+        {
+            const VkCommandBufferAllocateInfo oai = {
+                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                .commandPool = e->ofa_cmds, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                .commandBufferCount = 1,
+            };
+            if (e->AllocateCommandBuffers(e->dev, &oai, &e->ofa_cmd) != VK_SUCCESS)
+                disable_nv_ofa(e, "NV OFA command buffer init failed");
+        }
+    }
+#endif
+    return true;
 }
 
 static int half(int v, int times)
@@ -714,12 +1067,53 @@ static bool make_resources(engine_t *e)
         for (int k = 1; e->cfg.interpolate && k <= e->levels; k++)
         {
             const int lw = half(w, k), lh = half(h, k);
-            if (!make_image(e, &e->pyr[s][k], lw, lh, VK_FORMAT_R8_UNORM)
+            const VkImageUsageFlags extra = (k == 1 && e->use_nv_ofa)
+                ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0;
+            if (!make_volume_usage(e, &e->pyr[s][k], lw, lh, 1, VK_FORMAT_R8_UNORM, extra)
              || !make_image(e, &e->raw[s][k], half(lw, 2), half(lh, 2), field_format)
              || !make_image(e, &e->mv[s][k], half(lw, 2), half(lh, 2), field_format))
                 return false;
         }
     }
+
+#ifdef VK_NV_optical_flow
+    if (e->use_nv_ofa)
+    {
+        const int ow = half(w, 1), oh = half(h, 1);
+        const int fw = (ow + 3) / 4, fh = (oh + 3) / 4;
+        bool ok = true;
+        for (int i = 0; i < 2; i++)
+        {
+            ok &= make_ofa_image(e, &e->ofa_in[i], ow, oh, VK_FORMAT_R8_UNORM,
+                                 VK_OPTICAL_FLOW_USAGE_INPUT_BIT_NV,
+                                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+            ok &= make_ofa_image(e, &e->ofa_flow[i], fw, fh, VK_FORMAT_R16G16_SINT,
+                                 VK_OPTICAL_FLOW_USAGE_OUTPUT_BIT_NV,
+                                 VK_IMAGE_USAGE_SAMPLED_BIT);
+        }
+        if (ok)
+        {
+            const VkOpticalFlowSessionCreateInfoNV sci = {
+                .sType = VK_STRUCTURE_TYPE_OPTICAL_FLOW_SESSION_CREATE_INFO_NV,
+                .width = (uint32_t)ow,
+                .height = (uint32_t)oh,
+                .imageFormat = VK_FORMAT_R8_UNORM,
+                .flowVectorFormat = VK_FORMAT_R16G16_SINT,
+                .outputGridSize = VK_OPTICAL_FLOW_GRID_SIZE_4X4_BIT_NV,
+                .performanceLevel = VK_OPTICAL_FLOW_PERFORMANCE_LEVEL_MEDIUM_NV,
+                .flags = VK_OPTICAL_FLOW_SESSION_CREATE_BOTH_DIRECTIONS_BIT_NV,
+            };
+            if (e->fn_ofa_create(e->dev, &sci, NULL, &e->ofa_session) != VK_SUCCESS)
+            {
+                e->ofa_session = VK_NULL_HANDLE;
+                disable_nv_ofa(e, "NV OFA session create failed");
+            }
+        }
+        else
+            disable_nv_ofa(e, "NV OFA image alloc failed");
+    }
+#endif
+
     /* Always present, as the warp shader refers to it */
     if (!make_image(e, &e->field[0], half(w, 3), half(h, 3), field_format))
         return false;
@@ -761,18 +1155,21 @@ static bool make_resources(engine_t *e)
                               &e->raw[d][k], NULL))
                     return false;
         }
+        if (e->use_nv_ofa && !make_set_sampler(e, &e->s_nvflow[s], e->nearest_sampler,
+                                               NULL, NULL, IN(&e->ofa_flow[s]),
+                                               &e->mv[s][1], NULL))
+            return false;
         for (int i = 0; i < ENGINE_MAX_OUT; i++)
             if (!make_set(e, &e->s_project[s][i], NULL, NULL,
                           IN(&e->pyr[p][1], &e->pyr[s][1], &e->mv[0][1], &e->mv[1][1]),
-                          &e->field_raw[i], NULL))
+                          &e->field_raw[i], NULL)
+             || !make_set(e, &e->s_field[s][i], NULL, NULL,
+                          IN(&e->field_raw[i], &e->pyr[p][1], &e->pyr[s][1]),
+                          &e->field[i], NULL))
                 return false;
     }
     if (!make_set(e, &e->s_lut, NULL, NULL, NULL, &e->lut, NULL))
         return false;
-    for (int i = 0; e->cfg.interpolate && i < ENGINE_MAX_OUT; i++)
-        if (!make_set(e, &e->s_field[i], NULL, NULL, IN(&e->field_raw[i]),
-                      &e->field[i], NULL))
-            return false;
     return true;
 #undef IN
 }
@@ -797,6 +1194,13 @@ engine_t *engine_new(const struct engine_config *cfg)
         e->stride[i] = (e->row[i] + 63) & ~63;
         e->offset[i] = e->frame_size;
         e->frame_size += (size_t)e->stride[i] * e->lines[i];
+    }
+
+    if (cfg->interpolate && cfg->backend != BACKEND_VELFLOW)
+    {
+        e->fruc = nvfruc_new(cfg, cfg->backend == BACKEND_NVFRUC);
+        if (e->fruc != NULL)
+            return e;
     }
 
     if (!open_device(e) || !make_objects(e) || !make_resources(e))
@@ -824,12 +1228,20 @@ void engine_delete(engine_t *e)
 {
     if (e == NULL)
         return;
+    nvfruc_delete(e->fruc);
+    e->fruc = NULL;
     /* QueueSubmit is loaded last, so everything else is usable if it is set */
     if (e->dev && e->QueueSubmit)
     {
         e->DeviceWaitIdle(e->dev);
+#ifdef VK_NV_optical_flow
+        if (e->ofa_session && e->fn_ofa_destroy)
+            e->fn_ofa_destroy(e->dev, e->ofa_session, NULL);
+#endif
         for (int s = 0; s < 2; s++)
         {
+            free_image(e, &e->ofa_in[s]);
+            free_image(e, &e->ofa_flow[s]);
             free_image(e, &e->y[s]);
             free_image(e, &e->uv[s]);
             for (int k = 0; k <= MAX_LEVELS; k++)
@@ -852,12 +1264,15 @@ void engine_delete(engine_t *e)
 #ifdef ENGINE_PROFILE
         if (e->queries)    e->DestroyQueryPool(e->dev, e->queries, NULL);
 #endif
-        if (e->fence)      e->DestroyFence(e->dev, e->fence, NULL);
-        if (e->cmds)       e->DestroyCommandPool(e->dev, e->cmds, NULL);
-        if (e->sets)       e->DestroyDescriptorPool(e->dev, e->sets, NULL);
-        if (e->layout)     e->DestroyPipelineLayout(e->dev, e->layout, NULL);
-        if (e->set_layout) e->DestroyDescriptorSetLayout(e->dev, e->set_layout, NULL);
-        if (e->sampler)    e->DestroySampler(e->dev, e->sampler, NULL);
+        if (e->ofa_fence)       e->DestroyFence(e->dev, e->ofa_fence, NULL);
+        if (e->ofa_cmds)        e->DestroyCommandPool(e->dev, e->ofa_cmds, NULL);
+        if (e->fence)           e->DestroyFence(e->dev, e->fence, NULL);
+        if (e->cmds)            e->DestroyCommandPool(e->dev, e->cmds, NULL);
+        if (e->sets)            e->DestroyDescriptorPool(e->dev, e->sets, NULL);
+        if (e->layout)          e->DestroyPipelineLayout(e->dev, e->layout, NULL);
+        if (e->set_layout)      e->DestroyDescriptorSetLayout(e->dev, e->set_layout, NULL);
+        if (e->nearest_sampler) e->DestroySampler(e->dev, e->nearest_sampler, NULL);
+        if (e->sampler)         e->DestroySampler(e->dev, e->sampler, NULL);
     }
     if (e->dev && e->DestroyDevice)
         e->DestroyDevice(e->dev, NULL);
@@ -931,8 +1346,8 @@ static void profile_begin(engine_t *e)
 
 static void profile_end(engine_t *e)
 {
-    static const char *const names[] = { "lut", "direct", "import", "down", "search", "median",
-                                         "project", "warp" };
+    static const char *const names[] = { "lut", "direct", "import", "down", "search",
+                                         "median", "project", "bilateral", "nvflow", "warp" };
     uint64_t t[256];
     VkPhysicalDeviceProperties p;
     e->GetPhysicalDeviceProperties(e->gpu, &p);
@@ -952,11 +1367,13 @@ static void profile_end(engine_t *e)
 
 static void init_layouts(engine_t *e)
 {
-    VkImageMemoryBarrier b[2 * (2 + 3 * (MAX_LEVELS + 1)) + 1 + 2 * ENGINE_MAX_OUT];
+    VkImageMemoryBarrier b[2 * (2 + 3 * (MAX_LEVELS + 1)) + 1 + 2 * ENGINE_MAX_OUT + 4];
     const struct image *all[sizeof(b) / sizeof(b[0])];
     int n = 0;
     for (int s = 0; s < 2; s++)
     {
+        all[n++] = &e->ofa_in[s];
+        all[n++] = &e->ofa_flow[s];
         all[n++] = &e->y[s];
         all[n++] = &e->uv[s];
         for (int k = 0; k <= MAX_LEVELS; k++)
@@ -978,7 +1395,8 @@ static void init_layouts(engine_t *e)
         if (all[i]->img)
             b[m++] = (VkImageMemoryBarrier){
                 .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT
+                               | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                 .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
                 .newLayout = VK_IMAGE_LAYOUT_GENERAL,
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -987,8 +1405,8 @@ static void init_layouts(engine_t *e)
                 .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
             };
     e->CmdPipelineBarrier(e->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
-                          0, NULL, 0, NULL, m, b);
+                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          0, 0, NULL, 0, NULL, m, b);
 }
 
 static void set_matrix(float k[2], enum engine_matrix m)
@@ -1053,15 +1471,120 @@ static void record_import(engine_t *e, int direct_outputs)
         run(e, P_DOWN, e->s_down[e->slot][k], NULL, 0, im->w, im->h, 8);
         sync_shaders(e);
     }
+
+    if (e->use_nv_ofa && c->interpolate && e->ofa_in[e->slot].img)
+    {
+        const VkMemoryBarrier to_xfer = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+        };
+        e->CmdPipelineBarrier(e->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                              1, &to_xfer, 0, NULL, 0, NULL);
+        const struct image *src = &e->pyr[e->slot][1];
+        const VkImageCopy copy = {
+            .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .extent = { (uint32_t)src->w, (uint32_t)src->h, 1 },
+        };
+        e->CmdCopyImage(e->cmd, src->img, VK_IMAGE_LAYOUT_GENERAL,
+                        e->ofa_in[e->slot].img, VK_IMAGE_LAYOUT_GENERAL,
+                        1, &copy);
+        const VkMemoryBarrier from_xfer = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
+        };
+        e->CmdPipelineBarrier(e->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+                              1, &from_xfer, 0, NULL, 0, NULL);
+    }
+}
+
+static bool run_nv_ofa(engine_t *e, bool reset_hints)
+{
+#ifdef VK_NV_optical_flow
+    if (!e->use_nv_ofa || e->ofa_session == VK_NULL_HANDLE)
+        return false;
+    const int p = !e->slot, s = e->slot;
+    if (e->fn_ofa_bind(e->dev, e->ofa_session,
+                       VK_OPTICAL_FLOW_SESSION_BINDING_POINT_INPUT_NV,
+                       e->ofa_in[p].view, VK_IMAGE_LAYOUT_GENERAL) != VK_SUCCESS
+     || e->fn_ofa_bind(e->dev, e->ofa_session,
+                       VK_OPTICAL_FLOW_SESSION_BINDING_POINT_REFERENCE_NV,
+                       e->ofa_in[s].view, VK_IMAGE_LAYOUT_GENERAL) != VK_SUCCESS
+     || e->fn_ofa_bind(e->dev, e->ofa_session,
+                       VK_OPTICAL_FLOW_SESSION_BINDING_POINT_FLOW_VECTOR_NV,
+                       e->ofa_flow[0].view, VK_IMAGE_LAYOUT_GENERAL) != VK_SUCCESS
+     || e->fn_ofa_bind(e->dev, e->ofa_session,
+                       VK_OPTICAL_FLOW_SESSION_BINDING_POINT_BACKWARD_FLOW_VECTOR_NV,
+                       e->ofa_flow[1].view, VK_IMAGE_LAYOUT_GENERAL) != VK_SUCCESS)
+    {
+        disable_nv_ofa(e, "NV OFA image bind failed");
+        return false;
+    }
+
+    const VkCommandBufferBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    if (e->BeginCommandBuffer(e->ofa_cmd, &bi) != VK_SUCCESS)
+    {
+        disable_nv_ofa(e, "NV OFA command begin failed");
+        return false;
+    }
+    const VkOpticalFlowExecuteInfoNV ei = {
+        .sType = VK_STRUCTURE_TYPE_OPTICAL_FLOW_EXECUTE_INFO_NV,
+        .flags = reset_hints ? VK_OPTICAL_FLOW_EXECUTE_DISABLE_TEMPORAL_HINTS_BIT_NV : 0,
+    };
+    e->fn_ofa_exec(e->ofa_cmd, e->ofa_session, &ei);
+    if (e->EndCommandBuffer(e->ofa_cmd) != VK_SUCCESS)
+    {
+        disable_nv_ofa(e, "NV OFA command end failed");
+        return false;
+    }
+    const VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1, .pCommandBuffers = &e->ofa_cmd,
+    };
+    if (e->QueueSubmit(e->ofa_queue, 1, &si, e->ofa_fence) != VK_SUCCESS)
+    {
+        disable_nv_ofa(e, "NV OFA submit failed");
+        return false;
+    }
+    if (e->WaitForFences(e->dev, 1, &e->ofa_fence, VK_TRUE, TIMEOUT_NS) != VK_SUCCESS)
+    {
+        disable_nv_ofa(e, "NV OFA execution timed out");
+        return false;
+    }
+    e->ResetFences(e->dev, 1, &e->ofa_fence);
+    return true;
+#else
+    (void)e;
+    (void)reset_hints;
+    return false;
+#endif
+}
+
+static void record_nvflow(engine_t *e)
+{
+    /* Converts half-size S10.5 vectors to full-size pixels: (raw / 32.0) * 2.0 */
+    const float scale = 2.0f / 32.0f;
+    for (int d = 0; d < 2; d++)
+        run(e, P_NVFLOW, e->s_nvflow[d], &scale, sizeof(scale),
+            e->mv[d][1].w, e->mv[d][1].h, 8);
+    sync_shaders(e);
 }
 
 static void record_search(engine_t *e)
 {
+    const float lambda = e->cfg.drawn ? 0.005f : 0.003f;
     for (int k = e->levels; k >= 1; k--)
     {
         const struct search_pc pc = {
             .scale = 1 << k, .coarsest = k == e->levels, .radius = 4,
-            .lambda = 0.002f,
+            .lambda = lambda,
         };
         const int w = e->raw[0][k].w, h = e->raw[0][k].h;
         for (int d = 0; d < 2; d++)
@@ -1083,7 +1606,8 @@ static void record_outputs(engine_t *e, int count, const float *times)
         if (times[n] >= 1.f)
             continue;
         any_interp = true;
-        run(e, P_PROJECT, e->s_project[e->slot][n], &times[n], sizeof(times[n]),
+        const struct project_pc ppc = { .t = times[n], .drawn = c->drawn };
+        run(e, P_PROJECT, e->s_project[e->slot][n], &ppc, sizeof(ppc),
             e->field[n].w, e->field[n].h, 8);
     }
     if (any_interp)
@@ -1093,7 +1617,8 @@ static void record_outputs(engine_t *e, int count, const float *times)
         {
             if (times[n] >= 1.f)
                 continue;
-            run(e, P_MEDIAN, e->s_field[n], NULL, 0,
+            const struct project_pc ppc = { .t = times[n], .drawn = c->drawn };
+            run(e, P_BILATERAL, e->s_field[e->slot][n], &ppc, sizeof(ppc),
                 e->field[n].w, e->field[n].h, 8);
         }
         sync_shaders(e);
@@ -1112,6 +1637,7 @@ static void record_outputs(engine_t *e, int count, const float *times)
                 .wide = e->bps == 2, .shift = c->shift,
                 .maxcode = (1 << c->bits) - 1, .t = times[n], .copy = copy,
                 .fast = e->fast, .drawn = e->cfg.drawn,
+                .blend = c->flow_blend, .sharpness = e->eff_sharpness,
             };
             run(e, P_WARP, e->s_warp[e->slot][n], &pc, sizeof(pc),
                 half(pc.size[0], 2), pc.size[1], 16);
@@ -1131,10 +1657,44 @@ static void copy_rows(uint8_t *dst, int dst_pitch, const uint8_t *src,
         memcpy(dst + (size_t)y * dst_pitch, src + (size_t)y * src_pitch, row);
 }
 
+static bool submit_and_wait(engine_t *e)
+{
+    if (e->EndCommandBuffer(e->cmd) != VK_SUCCESS)
+        return false;
+    const VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1, .pCommandBuffers = &e->cmd,
+    };
+    if (e->QueueSubmit(e->queue, 1, &si, e->fence) != VK_SUCCESS)
+        return false;
+    e->pending = true;
+    if (e->WaitForFences(e->dev, 1, &e->fence, VK_TRUE, TIMEOUT_NS) != VK_SUCCESS)
+        return false;
+    e->pending = false;
+    e->ResetFences(e->dev, 1, &e->fence);
+    return true;
+}
+
 bool engine_process(engine_t *e, const struct engine_frame *in, int count,
                     const float *times, const struct engine_frame *out)
 {
     const double start = now_ms();
+
+    if (e->fruc != NULL)
+    {
+        if (nvfruc_process(e->fruc, in, count, times, out))
+            return true;
+        nvfruc_delete(e->fruc);
+        e->fruc = NULL;
+        say(e, "NvOFFRUC failed at runtime — falling back to Vulkan");
+        if (!open_device(e) || !make_objects(e) || !make_resources(e))
+            return false;
+        e->fresh = true;
+        e->pushed = 0;
+        e->searched = false;
+        if (in == NULL)
+            return false;
+    }
 
     if (count > ENGINE_MAX_OUT || e->pending)
         return false;
@@ -1179,7 +1739,27 @@ bool engine_process(engine_t *e, const struct engine_frame *in, int count,
     }
     if (moving && !e->searched)
     {
-        record_search(e);
+        if (e->use_nv_ofa)
+        {
+            /* Finish import + pyramid + copy to ofa_in, run hardware OFA queue,
+             * then convert S10.5 flow and warp in a fresh compute submission. */
+            if (!submit_and_wait(e))
+                return false;
+            const bool reset_hints = e->fresh || e->pushed <= 2;
+            e->fresh = false;
+            const bool ofa_ok = run_nv_ofa(e, reset_hints);
+            if (e->BeginCommandBuffer(e->cmd, &bi) != VK_SUCCESS)
+                return false;
+#ifdef ENGINE_PROFILE
+            profile_begin(e);
+#endif
+            if (ofa_ok)
+                record_nvflow(e);
+            else
+                record_search(e);
+        }
+        else
+            record_search(e);
         e->searched = true;
     }
     if (count > 0 && !direct)
@@ -1187,19 +1767,8 @@ bool engine_process(engine_t *e, const struct engine_frame *in, int count,
     if (count > 0)
         barrier(e, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
 
-    if (e->EndCommandBuffer(e->cmd) != VK_SUCCESS)
+    if (!submit_and_wait(e))
         return false;
-    const VkSubmitInfo si = {
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-        .commandBufferCount = 1, .pCommandBuffers = &e->cmd,
-    };
-    if (e->QueueSubmit(e->queue, 1, &si, e->fence) != VK_SUCCESS)
-        return false;
-    e->pending = true;
-    if (e->WaitForFences(e->dev, 1, &e->fence, VK_TRUE, TIMEOUT_NS) != VK_SUCCESS)
-        return false;
-    e->pending = false;
-    e->ResetFences(e->dev, 1, &e->fence);
     e->fresh = false;
 #ifdef ENGINE_PROFILE
     profile_end(e);
@@ -1224,5 +1793,6 @@ bool engine_process(engine_t *e, const struct engine_frame *in, int count,
 }
 
 void engine_set_fast(engine_t *e, bool fast) { e->fast = fast; }
-double engine_last_ms(const engine_t *e) { return e->last_ms; }
-const char *engine_device(const engine_t *e) { return e->name; }
+double engine_last_ms(const engine_t *e) { return e->fruc ? nvfruc_last_ms(e->fruc) : e->last_ms; }
+const char *engine_device(const engine_t *e) { return e->fruc ? nvfruc_device(e->fruc) : e->name; }
+const char *engine_backend(const engine_t *e) { return e->fruc ? nvfruc_backend(e->fruc) : e->backend_name; }

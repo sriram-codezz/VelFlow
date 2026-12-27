@@ -62,6 +62,7 @@ enum change analysis_push(analysis_t *a, const uint8_t *luma, int pitch,
     const int bw = a->w / BLOCK + 1;
     uint64_t sum = 0;
     float worst = 0;
+    int changed_blocks = 0, total_blocks = 0;
 
     for (int y = 0; y < a->h; y++)
     {
@@ -92,6 +93,9 @@ enum change analysis_push(analysis_t *a, const uint8_t *luma, int pitch,
                 const float mean = (float)a->block[b] / (cols * (y % BLOCK + 1));
                 if (mean > worst)
                     worst = mean;
+                if (mean > 28.0f)
+                    changed_blocks++;
+                total_blocks++;
                 sum += a->block[b];
             }
     }
@@ -104,6 +108,7 @@ enum change analysis_push(analysis_t *a, const uint8_t *luma, int pitch,
         for (int i = 0; i < BINS; i++)
             moved += abs(hist[i] - a->hist[i]);
         const float spread = moved / (2 * n);
+        const float frac = total_blocks > 0 ? (float)changed_blocks / total_blocks : 0.f;
 
         /* A logo may keep moving over repeated drawings, so also accept a
          * change that is tiny next to the recent ones. */
@@ -113,7 +118,7 @@ enum change analysis_push(analysis_t *a, const uint8_t *luma, int pitch,
             a->motion *= 0.8f;
             return CHANGE_REPEAT; /* keep comparing with the original */
         }
-        if ((mad > 12 && spread > 0.35f) || mad > 45)
+        if ((mad > 12 && spread > 0.35f) || mad > 45 || frac > 0.65f)
             result = CHANGE_CUT;
         else
             a->motion = mad;

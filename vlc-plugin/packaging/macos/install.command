@@ -159,6 +159,24 @@ if [ -n "$TARGET_USER" ]; then
     chown "${TARGET_USER}${TARGET_GROUP:+:$TARGET_GROUP}" "$VLCRC" 2>/dev/null || true
 fi
 
+# Install the in-app VLC Lua extension (VLC -> Extensions -> VelFlow)
+LUA_SRC="$HERE/velflow.lua"
+if [ -f "$LUA_SRC" ]; then
+    VLC_SUPPORT_DIR="$TARGET_HOME/Library/Application Support/org.videolan.vlc"
+    EXT_DIR="$VLC_SUPPORT_DIR/lua/extensions"
+    ensure_dir "$TARGET_HOME/Library"
+    ensure_dir "$TARGET_HOME/Library/Application Support"
+    ensure_dir "$VLC_SUPPORT_DIR"
+    ensure_dir "$VLC_SUPPORT_DIR/lua"
+    ensure_dir "$EXT_DIR"
+    cp "$LUA_SRC" "$EXT_DIR/velflow.lua"
+    chmod 644 "$EXT_DIR/velflow.lua"
+    if [ -n "$TARGET_USER" ]; then
+        chown "${TARGET_USER}${TARGET_GROUP:+:$TARGET_GROUP}" "$EXT_DIR/velflow.lua" 2>/dev/null || true
+    fi
+    echo "Installed VelFlow UI panel into $EXT_DIR/velflow.lua"
+fi
+
 # Check for Vulkan / MoltenVK runtime
 HAS_VULKAN=0
 for lib in \
@@ -180,7 +198,8 @@ done
 echo ""
 echo "[DONE] VelFlow is installed and enabled!"
 echo "Just open any video in VLC normally."
-echo "To customize settings in VLC: VLC -> Settings -> Show All -> Video -> Filters -> VelFlow"
+echo "Open the VelFlow panel in VLC: VLC -> Extensions -> VelFlow"
+echo "Advanced settings: VLC -> Settings -> Show All -> Video -> Filters -> VelFlow"
 
 if [ "$HAS_VULKAN" -eq 0 ]; then
     echo ""

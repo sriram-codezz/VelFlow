@@ -79,6 +79,11 @@ for %%F in (libvelflow_plugin.dll libsmooth_plugin.dll) do (
 )
 if "%REMOVED%"=="0" echo VelFlow plugin DLL was not installed in %VLC_DIR%.
 
+if exist "%VLC_DIR%\lua\extensions\velflow.lua" (
+    del /F /Q "%VLC_DIR%\lua\extensions\velflow.lua"
+    echo Removed %VLC_DIR%\lua\extensions\velflow.lua
+)
+
 if exist "%VLC_DIR%\vlc-cache-gen.exe" (
     echo Updating VLC plugin cache...
     "%VLC_DIR%\vlc-cache-gen.exe" "%VLC_DIR%\plugins" >nul 2>&1

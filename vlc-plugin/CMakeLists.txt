@@ -65,6 +65,7 @@ endif()
 add_library(smooth_core STATIC
     src/core/analysis.c
     src/core/engine.c
+    src/core/nvfruc.c
 )
 add_dependencies(smooth_core smooth_shaders)
 target_include_directories(smooth_core PUBLIC
