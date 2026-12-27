@@ -73,8 +73,14 @@ After running the installer once:
 - On Windows, `install.bat` also registers the **`velflow://`** bridge automatically so the YouTube extension's **"Open in VLC"** button works right away.
 
 ### Adjust Settings Inside VLC
-- **Windows / Linux:** **Tools → Preferences → Show settings: All → Video → Filters → VelFlow**
-- **macOS:** **VLC → Settings → Show All → Video → Filters → VelFlow**
+- **In-app Control Panel (recommended):**
+  - **Windows / Linux:** **View → VelFlow**
+  - **macOS:** **VLC → Extensions → VelFlow**
+  - Shows live detected GPU/backend status, quick ON/OFF toggle, presets (**Smooth Film**, **Anime Clean**, **HDR Glow**, **Reset**), motion/FPS/backend/RCAS controls, and HDR sliders.
+  - *(Note: VLC 3.0.x does not allow external video filter plugins to add buttons to the bottom playbar without patching VLC itself, so VelFlow uses VLC's native menu entry.)*
+- **Full Advanced Preferences:**
+  - **Windows / Linux:** **Tools → Preferences → Show settings: All → Video → Filters → VelFlow**
+  - **macOS:** **VLC → Settings → Show All → Video → Filters → VelFlow**
 - For **4K (`2160p`)** motion smoothing on strong GPUs, set **Largest video height to smooth** to `2160`.
 
 ---
@@ -86,7 +92,12 @@ When using `play.bat` (Windows) or `./play.sh` (Linux/macOS):
 | Option | Default | Meaning |
 |---|---|---|
 | `--smooth-motion` | `motion` | `motion`, `anime`, or `off` |
-| `--smooth-fps` | `0` | Target frame rate, up to 120 (`0` matches your screen) |
+| `--smooth-fps` | `0` | Target frame rate, up to 240 (`0` matches your screen) |
+| `--smooth-backend` | `auto` | `auto`, `vendor`, `nvfruc` (optional user-supplied NVIDIA NvOFFRUC, 8-bit SDR only), or `velflow` |
+| `--smooth-nvfruc-dir` | *(empty)* | Optional folder containing `libNvOFFRUC.so` / `NvOFFRUC.dll` and CUDA 11 runtime |
+| `--smooth-strength` | `1.0` | Optical-flow interpolation strength (`0.0` to `1.0`) |
+| `--smooth-upscale` | `auto` | `auto` (RCAS 0.22), `rcas` (0.35), or `off` |
+| `--smooth-sharpness` | `0.0` | Adaptive sharpening override (`0.0` uses the mode default, up to `1.0`) |
 | `--smooth-max-height` | `1440` | Taller videos are not smoothed (set `2160` for 4K) |
 | `--smooth-hdr`, `--no-smooth-hdr` | on | Convert HDR10/HLG to SDR |
 | `--smooth-hdr-white` | `203` | SDR white level in nits (lower is brighter) |
