@@ -138,35 +138,38 @@ jobs:
 
   macos:
     name: VLC Plugin — macOS (arm64 + x64)
-    runs-on: macos-latest
+    runs-on: macos-26-intel
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
       - name: Install dependencies
-        run: |
-          brew install cmake ninja glslang vulkan-headers
-          brew install --cask vlc
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        run: brew install cmake ninja glslang vulkan-headers
 
-      - name: Download VLC 3.0.21 headers & Intel DMG
+      - name: Download VLC 3.0.21 headers & DMGs (arm64 + x64)
         run: |
           curl -fSL -o vlc-src.tar.xz https://get.videolan.org/vlc/3.0.21/vlc-3.0.21.tar.xz
           mkdir -p /tmp/vlc-src
           tar -xf vlc-src.tar.xz -C /tmp/vlc-src --strip-components=1 vlc-3.0.21/include
+          curl -fSL -o vlc-arm64.dmg https://get.videolan.org/vlc/3.0.21/macosx/vlc-3.0.21-arm64.dmg
           curl -fSL -o vlc-intel64.dmg https://get.videolan.org/vlc/3.0.21/macosx/vlc-3.0.21-intel64.dmg
-          hdiutil attach -nobrowse -readonly -mountpoint /tmp/vlc-dmg vlc-intel64.dmg
+          hdiutil attach -nobrowse -readonly -mountpoint /tmp/vlc-dmg-arm64 vlc-arm64.dmg
+          hdiutil attach -nobrowse -readonly -mountpoint /tmp/vlc-dmg-x64 vlc-intel64.dmg
 
       - name: Configure, Build & Verify (arm64 + x64)
         run: |
           cmake -S vlc-plugin -B vlc-plugin/build-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DVLC_INCLUDE_DIR=/tmp/vlc-src/include \
-            -DVLC_CORE_LIB=/Applications/VLC.app/Contents/MacOS/lib/libvlccore.dylib
+            -DVLC_CORE_LIB=/tmp/vlc-dmg-arm64/VLC.app/Contents/MacOS/lib/libvlccore.dylib
           cmake --build vlc-plugin/build-arm64
 
           cmake -S vlc-plugin -B vlc-plugin/build-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES=x86_64 \
             -DVLC_INCLUDE_DIR=/tmp/vlc-src/include \
-            -DVLC_CORE_LIB=/tmp/vlc-dmg/VLC.app/Contents/MacOS/lib/libvlccore.dylib
+            -DVLC_CORE_LIB=/tmp/vlc-dmg-x64/VLC.app/Contents/MacOS/lib/libvlccore.dylib
           cmake --build vlc-plugin/build-x64
 
           file vlc-plugin/build-arm64/plugins/libvelflow_plugin.dylib | grep -q 'arm64'
@@ -176,9 +179,11 @@ jobs:
           codesign --force --sign - vlc-plugin/build-x64/plugins/libvelflow_plugin.dylib
           codesign --verify vlc-plugin/build-x64/plugins/libvelflow_plugin.dylib
 
-      - name: Detach VLC Intel DMG
+      - name: Detach VLC DMGs
         if: always()
         run: |
-          if hdiutil info | grep -q '/tmp/vlc-dmg'; then
-            hdiutil detach /tmp/vlc-dmg || hdiutil detach -force /tmp/vlc-dmg
-          fi
+          for mp in /tmp/vlc-dmg-arm64 /tmp/vlc-dmg-x64; do
+            if hdiutil info | grep -q "$mp"; then
+              hdiutil detach "$mp" || hdiutil detach -force "$mp"
+            fi
+          done
