@@ -1,22 +1,28 @@
 # VelFlow
 
-**Razor-sharp HDR Glow & silky 60–120 fps motion** — a side-by-side suite for **YouTube** and **VLC Media Player**.
+[![Latest Release](https://img.shields.io/github/v/release/sriram-codezz/VelFlow?style=flat-square&color=14b8a6)](https://github.com/sriram-codezz/VelFlow/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/sriram-codezz/VelFlow/total?style=flat-square&color=f59e0b)](https://github.com/sriram-codezz/VelFlow/releases)
+[![Build](https://img.shields.io/github/actions/workflow/status/sriram-codezz/VelFlow/build.yml?style=flat-square&label=build)](https://github.com/sriram-codezz/VelFlow/actions/workflows/build.yml)
+[![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS%20%7C%20Web-3b82f6?style=flat-square)](#vlc-plugin--one-time-setup-guide-60240-fps--hdr)
+[![License](https://img.shields.io/github/license/sriram-codezz/VelFlow?style=flat-square&color=64748b)](LICENSE)
+
+**Razor-sharp HDR Glow & silky 60–240 fps motion** — a side-by-side suite for **all HTML5 web videos (including YouTube)** and **VLC Media Player**.
 
 Inspired by Lord Murugan's *Vel* (sharpness & speed) and *Flow* (buttery high-frame-rate motion), VelFlow runs **100% locally** on your device — **zero coding, zero compilers, no MinGW or terminal setup**.
 
 | What's Included | Folder | Highlights |
 |---|---|---|
-| **VelFlow for YouTube** | [`yt-extension/`](yt-extension/) | Live **HDR Glow, Anime Pop, Cinema, Vivid & Vel Sharpness** right inside YouTube + **1-click "Open in VLC"** button |
-| **VelFlow for VLC** | [`vlc-plugin/`](vlc-plugin/) | Native Vulkan GPU **60–120 fps motion interpolation** + **HDR10/HLG to SDR** conversion for VLC 3.0.x |
+| **VelFlow All-Web Extension** | [`yt-extension/`](yt-extension/) | Real-time **WebGL2 Optical Flow (60–144+ fps)**, **HDR Glow, Anime Pop, Cinema, Vivid & Vel Sharpness** on every HTML5 `<video>` site (ON by default, with per-site pause toggle) + **1-click "Open in VLC"** |
+| **VelFlow for VLC** | [`vlc-plugin/`](vlc-plugin/) | Native Vulkan GPU **60–240 fps motion interpolation**, `VK_NV_optical_flow` / optional `NvOFFRUC`, RCAS sharpening, **HDR10/HLG to SDR**, and the in-app **`View → VelFlow`** control panel for VLC 3.0.x |
 
 > [!TIP]
 > **Download everything ready-to-run from [Latest Releases](../../releases/latest)** — no building required.
 
 ---
 
-## YouTube Extension — Instant Setup
+## All-Web Browser Extension (v2.4.0) — Instant Setup
 
-Enhance every YouTube video live in your browser (Chrome, Edge, Brave, Opera, or Firefox) with **zero coding**:
+Enhance **any website with HTML5 `<video>`** (YouTube, Twitch, Vimeo, Reddit, X, course players, embedded iframes, and local video) in Chrome, Edge, Brave, Opera, or Firefox with **zero coding**:
 
 ### Fastest Way — True 1-Click Install (Userscript)
 If you use **Tampermonkey** or **Violentmonkey** in any browser, click once to install (auto-updates from GitHub):
@@ -39,20 +45,20 @@ If you use **Tampermonkey** or **Violentmonkey** in any browser, click once to i
 
 </details>
 
-### Step 3: Use It on Any YouTube Video
-1. Open (or refresh) any YouTube video.
-2. Look at the **YouTube player bar** (bottom-right controls):
-   - **Vel icon** — click to toggle **VelFlow HDR Glow** ON/OFF instantly (or press **`Alt + V`** anytime to compare Before vs. After).
-   - **VLC cone icon** — click to pause YouTube and launch the exact video timestamp in **VLC with 60–120 fps Vulkan smoothing** (requires the one-time VLC setup below).
-3. Click the **VelFlow icon** in your browser toolbar to switch presets (**HDR Glow**, **Anime Pop**, **Cinema**, **Vivid**) or drag sliders live:
+### Step 3: Use It on Any Video Website
+1. Open (or refresh) any webpage with an HTML5 `<video>`.
+2. Controls adapt automatically:
+   - **YouTube:** Three inline buttons in the player bar (bottom-right) — **Vel icon** (toggle ON/OFF, right-click for HDR Filters, `Alt + V`), **FPS pill** (`AUTO` / `60` / `90` / `120` / `144` — opens the unified panel, `Alt + F`), and **VLC cone icon** (launch current timestamp in VLC).
+   - **All other websites:** A compact, auto-hiding floating corner pill (**Vel / FPS / VLC**) appears only on pages with a qualifying video (non-video pages stay untouched). Pause or resume any domain anytime from the panel footer or the toolbar popup (**Active on site** / **Paused on site**).
+3. Click the **VelFlow icon** in your browser toolbar (or press **`Alt + F`**) to switch presets (**HDR Glow**, **Anime Pop**, **Cinema**, **Vivid**), tweak Optical Flow settings, or drag live sliders:
    - `HDR Glow` · `Exposure` · `Contrast` · `Saturation` · `Shadow Lift` · `Vel Sharpness`
 
 > [!NOTE]
-> The YouTube extension works completely **on its own** for live HDR Glow & sharpening. Installing the VLC plugin below is only needed if you also want the **1-click "Open in VLC" 60–120 fps motion interpolation** button.
+> The browser extension works completely **on its own** (WebGL2 Optical Flow + HDR/color/sharpening). Cross-origin videos without CORS headers automatically fall back to compositor-level SVG HDR/color/sharpening, and DRM-protected streams (Netflix, Prime Video, Disney+, etc.) block WebGL frame reads at the browser level. Installing the VLC plugin below is only needed for the **1-click "Open in VLC"** button.
 
 ---
 
-## VLC Plugin — One-Time Setup Guide (60–120 fps + HDR)
+## VLC Plugin — One-Time Setup Guide (60–240 fps + HDR)
 
 ### Requirements
 - **VLC Media Player 3.0.x** (64-bit)
